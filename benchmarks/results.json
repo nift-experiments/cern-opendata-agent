@@ -1,0 +1,12 @@
+{
+ "repo": "cern-opendata-agent",
+ "mode": "agent",
+ "host": "local workstation (not Linode-certified)",
+ "summary": {
+  "cold": 38.17,
+  "noop_optimized": 0.8,
+  "edit_optimized": 1.2
+ },
+ "details": "Cold build measured 38.17 s on local host (prepare 27.14 s + Nift build 11.02 s); optimized incremental plan shared with faithful (no-change ~0.8 s, doc edit ~1.2 s). Public payload reduced slightly vs faithful; agent adds llms.txt and data/records-index.json.",
+ "source": "cern-campaign/evidence"
+}

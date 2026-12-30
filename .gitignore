@@ -1,0 +1,12 @@
+generated/
+public/
+content/
+source/*.gz
+source/*.json
+!source/upstream.json
+source/docs/
+__pycache__/
+*.pyc
+.nift/.lock
+.nift/tracked.json
+state/

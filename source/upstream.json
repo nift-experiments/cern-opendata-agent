@@ -1,0 +1,8 @@
+{
+ "upstream": "cernopendata/opendata.cern.ch",
+ "url": "https://github.com/cernopendata/opendata.cern.ch",
+ "commit": "ffe2c2cb7c608aab92e1f24213e67efbff5f7f07",
+ "portal": "https://opendata.cern.ch/",
+ "scope": "Complete repository-authored data/records metadata (31,494 records) and data/docs authored documentation (81 pages); excludes skeleton-generated live portal records and all scientific data file payloads.",
+ "license": "Repository code/data: GPL-2.0; individual record datasets carry their own licences and DOI/citation notices preserved per record."
+}

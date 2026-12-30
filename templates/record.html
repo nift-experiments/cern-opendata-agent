@@ -1,0 +1,61 @@
+$[mp := "generated/routes/" + page.name + ".json"]$[d := inject(mp)]
+<!doctype html>
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$[html_escape(d.title)] · CERN Open Data Portal</title>
+<meta name="description" content="$[attr_escape(d.description)]">
+<meta name="generator" content="Nift">
+<link rel="canonical" href="$[attr_escape(d.canonical)]">
+<link rel="stylesheet" href="/assets/site.css">
+<script>(function(){try{var t=localStorage.getItem('cod-theme')||'light';document.documentElement.dataset.theme=t}catch(e){}})()</script>
+<script type="application/ld+json">$[d.jsonld]</script>
+
+</head>
+<body class="record-page">
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="topbar"><a class="brand" href="/index.html"><strong>CERN Open Data</strong><span>Metadata Catalogue</span></a><nav class="top-links" aria-label="Site"><a href="/records/">Records</a><a href="/docs/">Documentation</a><a href="https://opendata.cern.ch/" rel="noreferrer">Upstream portal ↗</a></nav><div class="top-actions"><button class="icon-btn search-open" type="button" aria-haspopup="dialog" aria-controls="search-dialog">Search <kbd>/</kbd></button><button class="icon-btn theme-toggle" type="button" aria-label="Toggle colour theme">◐</button></div></header>
+<main id="main" class="main">
+<p class="kicker">CERN Open Data record <strong>#$[html_escape(d.recid)]</strong> · $[html_escape(d.type_primary)]@if(d.type_secondary_html){ · $[d.type_secondary_html]}</p>
+<h1>$[html_escape(d.title)]</h1>
+@if(d.title_additional){<p class="subtitle">$[html_escape(d.title_additional)]</p>}
+<div class="record-abstract">$[d.abstract_html]</div>
+<section class="meta-grid" aria-label="Record metadata">
+  <dl>
+    <dt>Record ID</dt><dd>$[html_escape(d.recid)]</dd>
+    @if(d.doi){<dt>DOI</dt><dd><a href="https://doi.org/$[attr_escape(d.doi)]">$[html_escape(d.doi)]</a></dd>}
+    @if(d.license){<dt>Licence</dt><dd>@if(d.license_url){<a href="$[attr_escape(d.license_url)]">$[html_escape(d.license)]</a>} else {$[html_escape(d.license)]}</dd>}
+    <dt>Type</dt><dd>$[html_escape(d.type_primary)]@if(d.type_secondary_html){ <span class="muted">($[d.type_secondary_html])</span>}</dd>
+    @if(d.experiments_html){<dt>Experiment</dt><dd>$[d.experiments_html]</dd>}
+    @if(d.collaboration){<dt>Collaboration</dt><dd>$[html_escape(d.collaboration)]@if(d.collaboration_html){ · $[d.collaboration_html]}</dd>}
+    @if(d.accelerator){<dt>Accelerator</dt><dd>$[html_escape(d.accelerator)]</dd>}
+    @if(d.date_published){<dt>Date published</dt><dd>$[html_escape(d.date_published)]</dd>}
+    @if(d.date_created_text){<dt>Date created</dt><dd>$[html_escape(d.date_created_text)]</dd>}
+    @if(d.date_reprocessed){<dt>Date reprocessed</dt><dd>$[html_escape(d.date_reprocessed)]</dd>}
+    @if(d.collections_html){<dt>Collections</dt><dd>$[d.collections_html]</dd>}
+    @if(d.categories_html){<dt>Categories</dt><dd>$[d.categories_html]</dd>}
+    @if(d.keywords_html){<dt>Keywords</dt><dd>$[d.keywords_html]</dd>}
+    @if(d.formats_text){<dt>Formats</dt><dd>$[html_escape(d.formats_text)]</dd>}
+    @if(d.number_events){<dt>Events</dt><dd>$[d.number_events]</dd>}
+    <dt>Files</dt><dd>$[d.files_count]@if(d.size){ · $[html_escape(d.size_h)]}</dd>
+    <dt>Publisher</dt><dd>$[html_escape(d.publisher)]</dd>
+  </dl>
+</section>
+<section class="citation"><h2>Citation</h2><p>$[html_escape(d.citation)]</p></section>
+@if(d.relation_blocks.size() > 0){<section><h2>Related resources and usage</h2>@for(b : d.relation_blocks){<div class="relation-block"><h3>$[html_escape(b.label)]</h3>$[b.html]</div>}</section>}
+@if(d.extras.size() > 0){<section><h2>Additional scientific metadata</h2><dl class="extras">@for(e : d.extras){<dt>$[html_escape(e.label)]</dt><dd>$[e.html]</dd>}</dl></section>}
+<section><h2>Files ($[d.files_count])</h2>
+@if(d.files_count == 0){<p>No file records are attached to this metadata record.</p>} else {
+<details><summary>Show $[d.files_count] authoritative file references ($[html_escape(d.size_h)])</summary>
+<div class="table-wrap"><table class="files"><caption>Authoritative file references stay on CERN storage; this migration does not mirror them.</caption><thead><tr><th>File URI</th><th>Checksum</th><th>Size</th></tr></thead><tbody>
+@for(f : d.files){<tr><td><code>$[html_escape(f.uri)]</code></td><td><code>$[html_escape(f.checksum)]</code></td><td>$[html_escape(f.size_h)]</td></tr>}
+</tbody></table></div></details>
+}
+</section>
+<footer class="doc-footer"><p>Source: <a href="https://opendata.cern.ch/record/$[attr_escape(d.recid)]">opendata.cern.ch/record/$[html_escape(d.recid)]</a> · metadata from cernopendata/opendata.cern.ch · GPL-2.0 repository; individual datasets retain their stated licences and attribution. Unofficial Nift migration.</p></footer>
+</main>
+<dialog id="search-dialog" class="search-dialog" aria-labelledby="search-title"><div class="search-panel"><div class="search-head"><h2 id="search-title">Search CERN Open Data</h2><button class="icon-btn search-close" type="button" aria-label="Close search">×</button></div><input id="search-input" class="search-input" type="search" placeholder="Search records, DOIs, authors, docs..." autocomplete="off" aria-label="Search"><div id="search-results" class="search-results" role="listbox"></div><p id="search-status" class="search-status" aria-live="polite"></p></div></dialog>
+<script src="/assets/site.js" defer></script>
+<div hidden aria-hidden="true">@content</div>
+</body>
+</html>
