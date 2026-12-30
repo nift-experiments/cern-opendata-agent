@@ -61,6 +61,22 @@
    ]
   },
   {
+   "name": "missing_file_size",
+   "detected": true,
+   "issue_count": 1,
+   "issue_types": [
+    "missing_file_size"
+   ]
+  },
+  {
+   "name": "missing_relation_or_publisher",
+   "detected": true,
+   "issue_count": 1,
+   "issue_types": [
+    "missing_publisher"
+   ]
+  },
+  {
    "name": "missing_sitemap",
    "detected": true,
    "issue_count": 1,
@@ -120,8 +136,8 @@
    ]
   }
  ],
- "total": 14,
- "detected": 14,
+ "total": 16,
+ "detected": 16,
  "all_detected": true,
  "fixture_records": 2,
  "fixture_docs": 1
