@@ -6,7 +6,8 @@ docs, and emits Nift route contexts, filter pages, search index, sitemaps and
 agent indexes. Authoritative data files remain upstream and are never fetched.
 """
 from __future__ import annotations
-import argparse, gzip, hashlib, html, json, os, re, sys, time
+import argparse, gzip, hashlib, html, json, os, re, sys, time, multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from collections import Counter, defaultdict
 
@@ -38,6 +39,19 @@ def fmt_size(n):
         if abs(n) < 1024 or unit == 'PB':
             return f'{n:.1f} {unit}' if unit != 'B' else f'{int(n)} B'
         n /= 1024.0
+
+
+def public_url_for_route(route):
+    if route == 'index': return '/'
+    if route == 'docs/index': return '/docs/'
+    if route == 'records/index': return '/records/'
+    m = re.match(r'^record/(.+)/index$', route)
+    if m: return f'/record/{m.group(1)}/'
+    m = re.match(r'^docs/(.+)/index$', route)
+    if m: return f'/docs/{m.group(1)}/'
+    m = re.match(r'^records/([^/]+)/([^/]+)/index$', route)
+    if m: return f'/records/{m.group(1)}/{m.group(2)}/'
+    return '/' + route + '.html'
 
 
 def slug(s):
@@ -255,7 +269,7 @@ def make_record(rec):
         jsonld_obj['datePublished'] = str(rec.get('date_published'))
     if authors:
         jsonld_obj['creator'] = [{'@type': 'Person', 'name': (a.get('name') if isinstance(a, dict) else str(a))} for a in authors]
-    return {
+    ctx = {
         'kind': 'record', 'recid': rid, 'title': title, 'title_additional': rec.get('title_additional', ''),
         'type_secondary_html': ' · '.join(esc(t) for t in tsecondary),
         'experiments_html': ', '.join(f'<a href="/records/experiment/{attr(slug(e))}/">{esc(e)}</a>' for e in exps),
@@ -286,9 +300,163 @@ def make_record(rec):
         'source_url': f"https://github.com/cernopendata/opendata.cern.ch/blob/{META.get('commit','')}/data/records/",
         'record_hash': sha256_bytes(json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()),
     }
+    ctx['body_html'] = render_record_body(ctx)
+    for k in ('title_additional', 'type_secondary_html', 'experiments_html', 'collections_html', 'categories_html',
+              'keywords_html', 'date_created_text', 'formats_text', 'abstract_html', 'type_secondary',
+              'collaboration_html', 'license_url', 'relation_blocks', 'extras', 'citation', 'files',
+              'files_checksums', 'number_events', 'number_files', 'date_created', 'formats'):
+        ctx.pop(k, None)
+    return ctx
 
 
-def convert_docs(docs_dir: Path, cached_routes=None):
+RECORD_LINK_RE = re.compile(r'href="(?:https://opendata\.cern\.ch)?/record/([^/?#"]+)')
+
+
+def html_record_deps(text: str):
+    return set(RECORD_LINK_RE.findall(text or ''))
+
+
+def ctx_record_deps(ctx):
+    if ctx.get('body_html'):
+        refs = html_record_deps(ctx.get('body_html', ''))
+    else:
+        refs = set()
+        refs.update(html_record_deps(ctx.get('abstract_html', '')))
+        refs.update(html_record_deps(ctx.get('collaboration_html', '')))
+        for b in ctx.get('relation_blocks') or []:
+            refs.update(html_record_deps(b.get('html', '') if isinstance(b, dict) else ''))
+        for e in ctx.get('extras') or []:
+            refs.update(html_record_deps(e.get('html', '') if isinstance(e, dict) else ''))
+    refs.discard(str(ctx.get('recid', '')))
+    return sorted(x for x in refs if x)
+
+
+def render_record_body(ctx):
+    def e(v): return esc(str(v or ''))
+    def a(v): return attr(str(v or ''))
+    rid = e(ctx.get('recid'))
+    h = []
+    h.append(f'<p class="kicker">CERN Open Data record <strong>#{rid}</strong> · {e(ctx.get("type_primary"))}')
+    if ctx.get('type_secondary_html'):
+        h.append(f' · {ctx["type_secondary_html"]}')
+    h.append('</p>')
+    h.append(f'<h1>{e(ctx.get("title"))}</h1>')
+    if ctx.get('title_additional'):
+        h.append(f'<p class="subtitle">{e(ctx.get("title_additional"))}</p>')
+    h.append(f'<div class="record-abstract">{ctx.get("abstract_html", "")}</div>')
+    h.append('<section class="meta-grid" aria-label="Record metadata">\n  <dl>\n')
+    h.append(f'    <dt>Record ID</dt><dd>{rid}</dd>\n')
+    if ctx.get('doi'):
+        h.append(f'    <dt>DOI</dt><dd><a href="https://doi.org/{a(ctx.get("doi"))}">{e(ctx.get("doi"))}</a></dd>\n')
+    if ctx.get('license'):
+        if ctx.get('license_url'):
+            h.append(f'    <dt>Licence</dt><dd><a href="{a(ctx.get("license_url"))}">{e(ctx.get("license"))}</a></dd>\n')
+        else:
+            h.append(f'    <dt>Licence</dt><dd>{e(ctx.get("license"))}</dd>\n')
+    h.append(f'    <dt>Type</dt><dd>{e(ctx.get("type_primary"))}')
+    if ctx.get('type_secondary_html'):
+        h.append(f' <span class="muted">({ctx["type_secondary_html"]})</span>')
+    h.append('</dd>\n')
+    if ctx.get('experiments_html'):
+        h.append(f'    <dt>Experiment</dt><dd>{ctx["experiments_html"]}</dd>\n')
+    if ctx.get('collaboration'):
+        h.append(f'    <dt>Collaboration</dt><dd>{e(ctx.get("collaboration"))}')
+        if ctx.get('collaboration_html'):
+            h.append(f' · {ctx["collaboration_html"]}')
+        h.append('</dd>\n')
+    if ctx.get('accelerator'):
+        h.append(f'    <dt>Accelerator</dt><dd>{e(ctx.get("accelerator"))}</dd>\n')
+    if ctx.get('date_published'):
+        h.append(f'    <dt>Date published</dt><dd>{e(ctx.get("date_published"))}</dd>\n')
+    if ctx.get('date_created_text'):
+        h.append(f'    <dt>Date created</dt><dd>{e(ctx.get("date_created_text"))}</dd>\n')
+    if ctx.get('date_reprocessed'):
+        h.append(f'    <dt>Date reprocessed</dt><dd>{e(ctx.get("date_reprocessed"))}</dd>\n')
+    if ctx.get('collections_html'):
+        h.append(f'    <dt>Collections</dt><dd>{ctx["collections_html"]}</dd>\n')
+    if ctx.get('categories_html'):
+        h.append(f'    <dt>Categories</dt><dd>{ctx["categories_html"]}</dd>\n')
+    if ctx.get('keywords_html'):
+        h.append(f'    <dt>Keywords</dt><dd>{ctx["keywords_html"]}</dd>\n')
+    if ctx.get('formats_text'):
+        h.append(f'    <dt>Formats</dt><dd>{e(ctx.get("formats_text"))}</dd>\n')
+    if ctx.get('number_events'):
+        h.append(f'    <dt>Events</dt><dd>{ctx.get("number_events")}</dd>\n')
+    h.append(f'    <dt>Files</dt><dd>{ctx.get("files_count", 0)}')
+    if ctx.get('size'):
+        h.append(f' · {e(ctx.get("size_h"))}')
+    h.append('</dd>\n')
+    h.append(f'    <dt>Publisher</dt><dd>{e(ctx.get("publisher"))}</dd>\n')
+    h.append('  </dl>\n</section>\n')
+    h.append(f'<section class="citation"><h2>Citation</h2><p>{e(ctx.get("citation"))}</p></section>\n')
+    if ctx.get('relation_blocks'):
+        h.append('<section><h2>Related resources and usage</h2>')
+        for b in ctx['relation_blocks']:
+            h.append(f'<div class="relation-block"><h3>{e(b.get("label"))}</h3>{b.get("html", "")}</div>')
+        h.append('</section>\n')
+    if ctx.get('extras'):
+        h.append('<section><h2>Additional scientific metadata</h2><dl class="extras">')
+        for ex in ctx['extras']:
+            h.append(f'<dt>{e(ex.get("label"))}</dt><dd>{ex.get("html", "")}</dd>')
+        h.append('</dl></section>\n')
+    fc = int(ctx.get('files_count') or 0)
+    h.append(f'<section><h2>Files ({fc})</h2>\n')
+    if fc == 0:
+        h.append('<p>No file records are attached to this metadata record.</p>\n')
+    else:
+        h.append(f'<details><summary>Show {fc} authoritative file references ({e(ctx.get("size_h"))})</summary>\n')
+        h.append('<div class="table-wrap"><table class="files"><caption>Authoritative file references stay on CERN storage; this migration does not mirror them.</caption><thead><tr><th>File URI</th><th>Checksum</th><th>Size</th></tr></thead><tbody>\n')
+        for f in ctx.get('files') or []:
+            h.append(f'<tr><td><code>{e(f.get("uri"))}</code></td><td><code>{e(f.get("checksum"))}</code></td><td>{e(f.get("size_h"))}</td></tr>\n')
+        h.append('</tbody></table></div></details>\n')
+    h.append('</section>\n')
+    return ''.join(h)
+
+def make_doc(meta, md_text, slug_, source_path):
+    md = markdown.Markdown(extensions=MD_EXT, extension_configs=MD_CONF)
+    body = md.convert(md_text)
+    body = re.sub(r'href=/"(/[^"]+)"', r'href="\1"', body)
+    body = re.sub(r'href="(/[^"<>\s]+)>', r'href="\1">', body)
+    body = local_urls(body)
+    title = str(meta.get('title') or slug_)
+    doc_hash = sha256_bytes((md_text + json.dumps(meta, sort_keys=True)).encode())
+    return {
+        'kind': 'doc', 'slug': slug_, 'title': title, 'doc_type': val(meta.get('type', '')),
+        'experiments': [str(x) for x in (meta.get('experiment') or [])],
+        'tags': [str(x) for x in (meta.get('tags') or [])],
+        'author': str(meta.get('author', '')),
+        'date_published': str(meta.get('date_published', '')),
+        'description': strip_tags(str((meta.get('short_description') or {}).get('content', '') if isinstance(meta.get('short_description'), dict) else meta.get('short_description', '')))[:300],
+        'body': body, 'name': f'docs/{slug_}/index', 'url': f'/docs/{slug_}/',
+        'canonical': f'https://opendata.cern.ch/docs/{slug_}',
+        'source_path': source_path,
+        'doc_hash': doc_hash,
+    }
+
+
+_RECORD_WORK = {}
+
+
+def _record_meta(ctx):
+    return {'title': ctx.get('title', ''), 'type': ctx.get('type_primary', ''),
+            'experiments': ctx.get('experiments', []), 'doi': ctx.get('doi', ''),
+            'license': ctx.get('license', ''), 'files_count': ctx.get('files_count', 0),
+            'size': ctx.get('size', 0)}
+
+
+def _record_job(rid):
+    rec = _RECORD_WORK['records'][rid]
+    key = sha256_bytes(json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode())
+    rf = _RECORD_WORK['gen'] / 'routes' / 'record' / rid / 'index.json'
+    if not _RECORD_WORK['force'] and _RECORD_WORK['prev_hash'].get(rid) == key and rf.exists():
+        return (rid, key, None, None, False, None, True)
+    ctx = make_record(rec)
+    changed = write_json_if_changed(rf, ctx, compact=True)
+    return (rid, key, _record_meta(ctx), ctx_record_deps(ctx), changed,
+            search_entry('record/%s/index' % rid, ctx), False)
+
+
+def convert_docs(docs_dir: Path, cached_routes=None, sources_out=None):
     cached_routes = cached_routes or {}
     out = []
     for jp in sorted(docs_dir.glob('*/*.json')):
@@ -306,38 +474,21 @@ def convert_docs(docs_dir: Path, cached_routes=None):
             if not mp.exists():
                 mp = jp.with_suffix('.md')
             md_text = mp.read_text(encoding='utf-8', errors='replace') if mp.exists() else ''
+            rel = jp.relative_to(docs_dir).as_posix()
+            if sources_out is not None:
+                sources_out[slug_] = {'meta': meta, 'md_text': md_text, 'source_path': rel}
             doc_hash = sha256_bytes((md_text + json.dumps(meta, sort_keys=True)).encode())
             cached = cached_routes.get(slug_)
             if cached and cached.get('doc_hash') == doc_hash and cached.get('body'):
                 rec = dict(cached)
-                rec['source_path'] = jp.relative_to(docs_dir).as_posix()
+                rec['source_path'] = rel
                 out.append(rec)
                 continue
-            md = markdown.Markdown(extensions=MD_EXT, extension_configs=MD_CONF)
-            body = md.convert(md_text)
-            # Repair two malformed upstream link patterns before canonicalising URLs.
-            body = re.sub(r'href=/"(/[^"]+)"', r'href="\1"', body)
-            body = re.sub(r'href="(/[^"<>\s]+)>', r'href="\1">', body)
-            body = local_urls(body)
-            title = str(meta.get('title') or slug_)
-            out.append({
-                'kind': 'doc', 'slug': slug_, 'title': title, 'doc_type': val(meta.get('type', '')),
-                'experiments': [str(x) for x in (meta.get('experiment') or [])],
-                'tags': [str(x) for x in (meta.get('tags') or [])],
-                'author': str(meta.get('author', '')),
-                'date_published': str(meta.get('date_published', '')),
-                'description': strip_tags(str((meta.get('short_description') or {}).get('content', '') if isinstance(meta.get('short_description'), dict) else meta.get('short_description', '')))[:300],
-                'body': body, 'name': f'docs/{slug_}/index', 'url': f'/docs/{slug_}/',
-                'canonical': f'https://opendata.cern.ch/docs/{slug_}',
-                'source_path': jp.relative_to(docs_dir).as_posix(),
-                'doc_hash': doc_hash,
-            })
-    # de-duplicate same slug (keep newest source path stable sorted)
+            out.append(make_doc(meta, md_text, slug_, rel))
     dedup = {}
     for d in out:
         dedup[d['slug']] = d
     return list(dedup.values())
-
 
 def filter_definitions(records):
     facets = {'type': defaultdict(list), 'experiment': defaultdict(list), 'collection': defaultdict(list), 'category': defaultdict(list), 'license': defaultdict(list)}
@@ -355,8 +506,8 @@ def filter_definitions(records):
             facets['license'][slug(r['license'])].append(rid)
     out = []
     for facet, groups in facets.items():
-        for key, ids in groups.items():
-            ids = sorted(set(ids), key=lambda x: (len(x), x))
+        for key in sorted(groups):
+            ids = sorted(set(groups[key]), key=lambda x: (len(x), x))
             route = f'records/{facet}/{key}/index'
             out.append({'facet': facet, 'key': key, 'ids': ids, 'route': route,
                         'url': f'/records/{facet}/{key}/', 'name': route,
@@ -371,6 +522,7 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
     t_all = time.perf_counter()
     changed_routes = []
     records = None
+    search_records = {}
     global KNOWN_RECIDS
     t_sha = time.perf_counter()
     records_sha = sha256_file(records_path)
@@ -405,17 +557,69 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
         prev_hash = prev.get('hash', {})
         new_hash = {}
         rendered = 0
-        for rec in records:
-            rid = str(rec.get('recid'))
-            key = sha256_bytes(json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode())
-            new_hash[rid] = key
-            rf = GEN / 'routes' / 'record' / rid / 'index.json'
-            if not force and prev_hash.get(rid) == key and rf.exists():
-                continue
-            ctx = make_record(rec)
-            if write_json_if_changed(rf, ctx, compact=True):
-                changed_routes.append(ctx['name'])
-            rendered += 1
+        deps_path = GEN / 'deps.json'
+        existing_deps = {} if force else (read_json(deps_path, {}) or {})
+        rec_deps_map = {} if force else dict(existing_deps.get('records', {}))
+        meta_path = GEN / 'records-meta.json'
+        meta_map = {} if force else (read_json(meta_path, {}) or {})
+        raw_for_deps = {}
+        raw_all = {}
+        rec_by_id = {str(r.get('recid')): r for r in records}
+        search_records = {} if force else dict(read_json(GEN / 'search-records.json', {}) or {})
+        workers = int(os.environ.get('NIFT_CERN_WORKERS', str(min(4, os.cpu_count() or 1))))
+        use_parallel = force and len(records) > 400 and workers > 1
+        if use_parallel:
+            _RECORD_WORK.clear()
+            _RECORD_WORK.update({'records': rec_by_id, 'gen': GEN, 'force': force, 'prev_hash': prev_hash})
+            rids = [str(r.get('recid')) for r in records]
+            ctxmp = multiprocessing.get_context('fork')
+            with ProcessPoolExecutor(max_workers=workers, mp_context=ctxmp) as ex:
+                for rid, key, meta, d, changed, ent, skipped in ex.map(_record_job, rids, chunksize=128):
+                    new_hash[rid] = key
+                    if skipped:
+                        if rid not in rec_deps_map:
+                            try: rec_deps_map[rid] = ctx_record_deps(json.loads((GEN / 'routes' / 'record' / rid / 'index.json').read_text(encoding='utf-8')))
+                            except Exception: rec_deps_map[rid] = []
+                        if rid not in meta_map:
+                            try:
+                                rctx = json.loads((GEN / 'routes' / 'record' / rid / 'index.json').read_text(encoding='utf-8'))
+                                meta_map[rid] = _record_meta(rctx)
+                            except Exception: pass
+                        if rec_deps_map.get(rid): raw_for_deps[rid] = rec_by_id[rid]
+                    else:
+                        if changed: changed_routes.append(f'record/{rid}/index')
+                        rendered += 1
+                        rec_deps_map[rid] = d
+                        meta_map[rid] = meta
+                        search_records[f'record/{rid}/index'] = ent
+                        if d: raw_for_deps[rid] = rec_by_id[rid]
+        else:
+            for rec in records:
+                rid = str(rec.get('recid'))
+                key = sha256_bytes(json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode())
+                new_hash[rid] = key
+                rf = GEN / 'routes' / 'record' / rid / 'index.json'
+                if not force and prev_hash.get(rid) == key and rf.exists():
+                    if rid not in rec_deps_map:
+                        try: rec_deps_map[rid] = ctx_record_deps(json.loads(rf.read_text(encoding='utf-8')))
+                        except Exception: rec_deps_map[rid] = []
+                    if rid not in meta_map:
+                        try:
+                            rctx = json.loads(rf.read_text(encoding='utf-8'))
+                            meta_map[rid] = _record_meta(rctx)
+                        except Exception: pass
+                    if rec_deps_map.get(rid): raw_for_deps[rid] = rec
+                    continue
+                ctx = make_record(rec)
+                if write_json_if_changed(rf, ctx, compact=True):
+                    changed_routes.append(ctx['name'])
+                rendered += 1
+                d = ctx_record_deps(ctx)
+                rec_deps_map[rid] = d
+                meta_map[rid] = _record_meta(ctx)
+                search_records[f'record/{rid}/index'] = search_entry(f'record/{rid}/index', ctx)
+                if d:
+                    raw_for_deps[rid] = rec
         current_ids = {str(r.get('recid')) for r in records}
         deleted_ids = [rid for rid in prev_hash if rid not in current_ids]
         for rid in deleted_ids:
@@ -423,6 +627,8 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
             if rf.exists(): rf.unlink()
             out = PUBLIC / 'record' / rid / 'index.html'
             if out.exists(): out.unlink()
+            rec_deps_map.pop(rid, None)
+            meta_map.pop(rid, None)
             changed_routes.append(f'record/{rid}/index')
         # remove stale record route files if any
         for rf in list((GEN / 'routes' / 'record').glob('*/index.json')):
@@ -430,6 +636,27 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
             if rid not in current_ids:
                 rf.unlink(); out = PUBLIC / 'record' / rid / 'index.html'
                 if out.exists(): out.unlink()
+                rec_deps_map.pop(rid, None); meta_map.pop(rid, None)
+        # persist minimal metadata and dependency state
+        meta_sorted = {k: meta_map[k] for k in sorted(meta_map, key=lambda x: (len(x), x))}
+        write_json_if_changed(meta_path, meta_sorted, compact=True)
+        deps_doc = {k: v for k, v in (read_json(deps_path, {}) or {}).items() if k != 'records'}
+        deps_doc['records'] = {k: rec_deps_map[k] for k in sorted(rec_deps_map)}
+        write_json_if_changed(deps_path, deps_doc, compact=True)
+        raw_path = GEN / 'record-raw.jsonl.gz'
+        if force:
+            # deterministic store of raw source only for records whose page can depend on known-record membership
+            chunks = []
+            for rid in sorted(raw_for_deps):
+                chunks.append((rid + '\t' + json.dumps(raw_for_deps[rid], ensure_ascii=False, separators=(',', ':')) + '\n').encode())
+            import io
+            raw_bytes = gzip.compress(b''.join(chunks), compresslevel=3, mtime=0)
+            write_bytes_if_changed(raw_path, raw_bytes)
+        elif raw_for_deps:
+            import io
+            payload = b''.join((rid + '\t' + json.dumps(rec, ensure_ascii=False, separators=(',', ':')) + '\n').encode() for rid, rec in raw_for_deps.items())
+            with open(raw_path, 'ab') as fh:
+                fh.write(gzip.compress(payload, compresslevel=3, mtime=0))
         prev['hash'] = new_hash; prev['count'] = len(new_hash); prev['deleted'] = deleted_ids
         result['records'] = {'records': len(records), 'rendered': rendered, 'deleted': len(deleted_ids),
                              'changed_routes': len(changed_routes), 'seconds': round(time.perf_counter() - t0, 3)}
@@ -447,7 +674,9 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                     cached_routes[r.get('slug')] = r
                 except Exception:
                     pass
-            docs = convert_docs(Path(docs_dir), cached_routes)
+            doc_sources = {}
+            docs = convert_docs(Path(docs_dir), cached_routes, sources_out=doc_sources)
+            write_json_if_changed(GEN / 'doc-sources.json', doc_sources, compact=True)
         else:
             # reuse cached docs route contexts for search/index stages
             docs = [{k: v for k, v in (read_json(p) or {}).items() if k in ('kind','slug','title','url','name','description','doc_hash','doc_type','experiments','tags')}
@@ -478,23 +707,48 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
             write_json_if_changed(GEN / 'docs-meta.json', [{k: d.get(k) for k in ('slug','title','url','name','description','doc_type','experiments','tags')} for d in docs], compact=True)
     else:
         docs = read_json(GEN / 'docs-meta.json', []) or []
+    # persist doc -> record dependencies alongside record dependencies
+    if (GEN / 'deps.json').exists() or 'docs' in steps:
+        dp = GEN / 'deps.json'
+        dd = read_json(dp, {}) or {}
+        dd['docs'] = {k: v for k, v in sorted((str(d.get('slug')), sorted(html_record_deps(d.get('body', '')))) for d in docs)}
+        write_json_if_changed(dp, dd, compact=True)
     # filter pages from records route contexts (compact keys needed)
     filters = []
     rec_summaries = []
     need_rec_summaries = (not records_cached) and ('filters' in steps or 'indexes' in steps)
     if need_rec_summaries:
-        for rf in sorted((GEN / 'routes' / 'record').glob('*/index.json')):
-            try:
-                rec_summaries.append(json.loads(rf.read_text(encoding='utf-8')))
-            except Exception:
-                pass
+        if records is not None and not records_cached:
+            for r in records:
+                typ = r.get('type') or {}
+                tprimary = str(typ.get('primary', '')) if isinstance(typ, dict) else str(typ)
+                exps = [str(x) for x in (r.get('experiment') or [])]
+                cols = [str(x) for x in (r.get('collections') or [])]
+                cats = r.get('categories') or {}
+                if isinstance(cats, dict):
+                    cl = ([str(cats.get('primary'))] if cats.get('primary') else []) + [str(x) for x in (cats.get('secondary') or [])]
+                elif isinstance(cats, list):
+                    cl = [str(x) for x in cats]
+                else:
+                    cl = [str(cats)] if cats else []
+                lic = r.get('license') or {}
+                lv = lic.get('attribution', '') if isinstance(lic, dict) else str(lic)
+                rec_summaries.append({'recid': str(r.get('recid')), 'type_primary': tprimary,
+                                      'experiments': exps, 'collections': cols, 'categories': cl, 'license': lv})
+        else:
+            for rf in sorted((GEN / 'routes' / 'record').glob('*/index.json')):
+                try:
+                    rec_summaries.append(json.loads(rf.read_text(encoding='utf-8')))
+                except Exception:
+                    pass
     if 'filters' in steps and not records_cached:
         t0 = time.perf_counter()
         filt = filter_definitions(rec_summaries)
         rendered = 0
-        titles = {}
-        for r in rec_summaries:
-            titles[str(r['recid'])] = r.get('title', '')
+        titles = {str(k): v.get('title', '') for k, v in (locals().get('meta_map') or read_json(GEN / 'records-meta.json', {}) or {}).items()}
+        if not titles:
+            for r in rec_summaries:
+                titles[str(r['recid'])] = r.get('title', '')
         prev = manifest.setdefault('filters', {})
         for f in filt:
             # build descending list html of records
@@ -512,6 +766,10 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
             prev[f['route']] = digest
             rendered += 1
         filters = filt
+        facets_state = {}
+        for f in filt:
+            facets_state.setdefault(f['facet'], {})[f['key']] = f['ids']
+        write_json_if_changed(GEN / 'facets-state.json', facets_state, compact=True)
         result['filters'] = {'pages': len(filt), 'rendered': rendered, 'seconds': round(time.perf_counter() - t0, 3)}
     else:
         filters = []
@@ -535,8 +793,8 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                 'filter_count': len(filt),
                 'type_links': links_for('type'), 'experiment_links': links_for('experiment'),
                 'collection_links': links_for('collection')[:24], 'category_links': links_for('category')[:24],
-                'total_files': sum(int(r.get('files_count') or 0) for r in rec_summaries),
-                'total_size': sum(int(r.get('size') or 0) for r in rec_summaries),
+                'total_files': sum(int(v.get('files_count') or 0) for v in (locals().get('meta_map') or {}).values()) if meta_map else sum(int(r.get('files_count') or 0) for r in rec_summaries),
+                'total_size': sum(int(v.get('size') or 0) for v in (locals().get('meta_map') or {}).values()) if meta_map else sum(int(r.get('size') or 0) for r in rec_summaries),
                 'facets': {facet: links_for(facet) for facet in ('type', 'experiment', 'collection', 'category', 'license')},
             }
             write_json_if_changed(idxcache_path, idxdata, compact=True)
@@ -566,38 +824,63 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
     # search
     if 'search' in steps:
         t0 = time.perf_counter()
-        cache_path = GEN / 'search-cache.json'
-        skip_search = (not force and not changed_routes and cache_path.exists() and (PUBLIC / 'search-index.json').exists())
+        pub_search = PUBLIC / 'search-index.json'
+        # Ensure exact lookup map exists and is valid even after cache corruption.
+        exact_path = PUBLIC / 'search-exact.json'
+        exact_ok = False
+        if exact_path.exists():
+            try:
+                ex = json.loads(exact_path.read_text(encoding='utf-8'))
+                exact_ok = isinstance(ex, dict) and isinstance(ex.get('records'), dict) and isinstance(ex.get('dois'), dict)
+            except Exception:
+                exact_ok = False
+        if not exact_ok:
+            mm_ex = read_json(GEN / 'records-meta.json', {}) or (locals().get('meta_map') or {})
+            if mm_ex:
+                rec_map = {rid: f'/record/{rid}/' for rid in sorted(mm_ex)}
+                doi_map = {str(mm_ex[rid].get('doi', '')).lower(): f'/record/{rid}/' for rid in sorted(mm_ex) if mm_ex[rid].get('doi')}
+                write_json_if_changed(exact_path, {'records': rec_map, 'dois': doi_map}, compact=True)
+        skip_search = (not force and not changed_routes and pub_search.exists())
         if skip_search:
             result['search'] = {'skipped': True, 'parsed': 0, 'seconds': round(time.perf_counter() - t0, 4)}
         else:
-            cache = read_json(cache_path, {}) or {'entries': {}}
-            entries = dict(cache.get('entries', {}))
-            if force or not entries:
-                entries = {}
+            entries = {}
+            if force:
+                if search_records:
+                    for (route, ent) in search_records.items():
+                        if ent: entries[ent['u']] = ent
                 for rf in sorted((GEN / 'routes').rglob('*.json')):
                     route = rf.relative_to(GEN / 'routes').with_suffix('').as_posix()
+                    if route.startswith('record/') and search_records:
+                        continue
                     try:
                         r = json.loads(rf.read_text(encoding='utf-8'))
                     except Exception:
                         continue
                     ent = search_entry(route, r)
-                    if ent: entries[route] = ent
-                parsed = len(entries)
+                    if ent: entries[ent['u']] = ent
             else:
-                parsed = 0
-                for route in changed_routes:
+                prev_pub = read_json(pub_search, {}) or {'docs': []}
+                entries = {e.get('u'): e for e in prev_pub.get('docs', []) if e.get('u')}
+                for route in sorted(set(changed_routes)):
                     rf = GEN / 'routes' / (route + '.json')
                     if not rf.exists():
-                        entries.pop(route, None); continue
-                    r = json.loads(rf.read_text(encoding='utf-8'))
+                        entries.pop(public_url_for_route(route), None)
+                        continue
+                    try:
+                        r = json.loads(rf.read_text(encoding='utf-8'))
+                    except Exception:
+                        continue
                     ent = search_entry(route, r)
-                    if ent: entries[route] = ent
-                    parsed += 1
+                    if ent: entries[ent['u']] = ent
             docs_out = sorted(entries.values(), key=lambda e: e['u'])
-            write_json_if_changed(cache_path, {'entries': entries}, compact=True)
-            write_text_if_changed(PUBLIC / 'search-index.json', json.dumps({'version': 1, 'docs': docs_out}, ensure_ascii=False, separators=(',', ':')))
-            result['search'] = {'docs': len(docs_out), 'parsed': parsed, 'seconds': round(time.perf_counter() - t0, 3)}
+            write_text_if_changed(pub_search, json.dumps({'version': 1, 'docs': docs_out}, ensure_ascii=False, separators=(',', ':')))
+            mm = locals().get('meta_map') or {}
+            if force and mm:
+                rec_map = {rid: f'/record/{rid}/' for rid in sorted(mm)}
+                doi_map = {str(mm[rid].get('doi', '')).lower(): f'/record/{rid}/' for rid in sorted(mm) if mm[rid].get('doi')}
+                write_json_if_changed(PUBLIC / 'search-exact.json', {'records': rec_map, 'dois': doi_map}, compact=True)
+            result['search'] = {'docs': len(docs_out), 'parsed': len(changed_routes) if not force else len(docs_out), 'seconds': round(time.perf_counter() - t0, 3)}
     # track
     docs_slugs_now = sorted(d.get('slug') for d in docs)
     docs_set_changed = docs_slugs_now != sorted(manifest.get('docs_slugs', []))
@@ -606,16 +889,27 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
         if records_cached and not docs_set_changed and (ROOT / '.nift' / 'tracked.json').exists():
             result['track'] = {'skipped': True, 'seconds': round(time.perf_counter() - t0, 4)}
         else:
-            tracked = []
-            for rf in sorted((GEN / 'routes').rglob('*.json')):
-                route = rf.relative_to(GEN / 'routes').with_suffix('').as_posix()
-                try:
-                    r = json.loads(rf.read_text(encoding='utf-8'))
-                except Exception:
-                    continue
-                kind = r.get('kind', '')
-                tpl = 'templates/record.html' if kind == 'record' else ('templates/doc.html' if kind == 'doc' else ('templates/home.html' if kind == 'home' else ('templates/doc-index.html' if kind == 'doc-index' else ('templates/record-index.html' if kind == 'record-index' else 'templates/filter.html'))))
-                tracked.append({'name': route, 'title': r.get('title', route), 'template': tpl})
+            meta_map = read_json(GEN / 'records-meta.json', {}) or {}
+            facets_state = read_json(GEN / 'facets-state.json', {}) or {}
+            entries = {}
+            for rid, m in meta_map.items():
+                route = f'record/{rid}/index'
+                entries[route] = {'name': route, 'title': m.get('title', rid), 'template': 'templates/record.html'}
+            for d in docs:
+                route = f'docs/{d["slug"]}/index'
+                entries[route] = {'name': route, 'title': d.get('title', route), 'template': 'templates/doc.html'}
+            for facet, keys in facets_state.items():
+                for key in keys:
+                    route = f'records/{facet}/{key}/index'
+                    entries[route] = {'name': route, 'title': f'{facet.title()}: {key}', 'template': 'templates/filter.html'}
+            for route, tpl in (('index', 'templates/home.html'), ('docs/index', 'templates/doc-index.html'), ('records/index', 'templates/record-index.html')):
+                rf = GEN / 'routes' / (route + '.json')
+                title = route
+                if rf.exists():
+                    try: title = json.loads(rf.read_text(encoding='utf-8')).get('title', route)
+                    except Exception: pass
+                entries[route] = {'name': route, 'title': title, 'template': tpl}
+            tracked = [entries[k] for k in sorted(entries)]
             write_json_if_changed(ROOT / '.nift' / 'tracked.json', {'tracked': tracked})
             result['track'] = {'tracked': len(tracked), 'seconds': round(time.perf_counter() - t0, 3)}
     manifest['docs_slugs'] = docs_slugs_now
@@ -632,7 +926,13 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                 if p.is_file():
                     rel = p.relative_to(ROOT / 'assets').as_posix()
                     write_bytes_if_changed(PUBLIC / 'assets' / rel, p.read_bytes())
-            routes = sorted(p.relative_to(GEN / 'routes').with_suffix('').as_posix() for p in (GEN / 'routes').rglob('*.json'))
+            meta_map = read_json(GEN / 'records-meta.json', {}) or {}
+            facets_state = read_json(GEN / 'facets-state.json', {}) or {}
+            route_set = {'index', 'docs/index', 'records/index'}
+            route_set.update(f'record/{rid}/index' for rid in meta_map)
+            route_set.update(f'docs/{d["slug"]}/index' for d in docs)
+            route_set.update(f'records/{facet}/{key}/index' for facet, keys in facets_state.items() for key in keys)
+            routes = sorted(route_set)
             urls = []
             for r in routes:
                 if r == 'index': url = '/'
@@ -650,14 +950,9 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                 lines += ['', '## Records', 'Record pages: /record/<recid>/', 'Search index: /search-index.json', 'Record index: /data/records-index.json']
                 write_text_if_changed(PUBLIC / 'llms.txt', '\n'.join(lines) + '\n')
                 if not (records_cached and (PUBLIC / 'data' / 'records-index.json').exists()):
-                    if records is None:
-                        records, _ = load_records(records_path)
-                    ridx = []
-                    for rec in records:
-                        ridx.append({'recid': str(rec.get('recid')), 'title': str(rec.get('title', '')),
-                                     'type': (rec.get('type') or {}).get('primary') if isinstance(rec.get('type'), dict) else str(rec.get('type', '')),
-                                     'experiment': rec.get('experiment', []), 'doi': str(rec.get('doi', '')),
-                                     'license': (rec.get('license') or {}).get('attribution') if isinstance(rec.get('license'), dict) else str(rec.get('license', ''))})
+                    ridx = [{'recid': rid, 'title': meta_map[rid].get('title', ''), 'type': meta_map[rid].get('type', ''),
+                             'experiment': meta_map[rid].get('experiments', []), 'doi': meta_map[rid].get('doi', ''),
+                             'license': meta_map[rid].get('license', '')} for rid in sorted(meta_map, key=lambda x: (len(x), x))]
                     write_json_if_changed(PUBLIC / 'data' / 'records-index.json', ridx, compact=True)
             result['extras'] = {'sitemap_urls': len(urls), 'seconds': round(time.perf_counter() - t0, 3)}
         manifest['docs_extras_sig'] = docs_sig

@@ -14,5 +14,22 @@
   "local_cold_round1": 38.17
  },
  "details": "Round 2 Linode (raw samples, no 95% CI): cold 84.99-85.83 s (prepare 62.3-62.5 s + Nift build 23.2-23.5 s); settled no-change 0.745-1.026 s (0 rebuilt); doc edit 1.33-1.35 s; filter template approx 0.95 s; prepared-input full build 22.16 s at 130 MB RSS. Public 831.27 MB; generated 502.4 MB; search 13.02 MB. Adds llms.txt and data/records-index.json.",
- "source": "cern-campaign/evidence"
+ "source": "cern-campaign/evidence",
+ "round3": {
+  "host": "temporary Linode g6-dedicated-4 (deleted; raw samples, no CI)",
+  "nift": "4.24.0 primary; v4.25 task runner evaluated separately",
+  "results": {
+   "linode_cold": 52.77,
+   "linode_prepared_build": 14.71,
+   "linode_noop_median": 0.995,
+   "linode_edit_median": 1.543,
+   "linode_template_median": 1.222,
+   "maintain_single_edit": 1.83,
+   "batch_exact_agent": "1..10000",
+   "final_verify_issues": 0,
+   "negative_controls": 16,
+   "targets_missed": true
+  },
+  "evidence": "campaign evidence/round3/ and repository verification/"
+ }
 }

@@ -49,6 +49,8 @@
   const results = document.getElementById('search-results');
   const status = document.getElementById('search-status');
   let index = null;
+  let exact = null;
+  const loadExact = () => { if (!exact) exact = fetch('/search-exact.json').then(r => r.json()).catch(() => ({records:{}, dois:{}})); return exact; };
   const open = () => { if (!dlg) return; if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', ''); if (input) input.focus(); load(); };
   const close = () => { if (!dlg) return; if (typeof dlg.close === 'function') dlg.close(); else dlg.removeAttribute('open'); };
   const load = () => { if (index) return Promise.resolve(index); index = fetch('/search-index.json').then(r => r.json()).then(d => d.docs || []); return index; };
@@ -72,6 +74,18 @@
         const docs = await load();
         const terms = q.split(/\s+/).filter(Boolean);
         const scored = [];
+        if (terms.length === 1) {
+          const ex = await loadExact();
+          const u = /^\d+$/.test(q) ? (ex.records || {})[q] : (/^10\./.test(q) ? (ex.dois || {})[q] : null);
+          if (u) {
+            const d = docs.find(x => x.u === u);
+            if (d) {
+              results.replaceChildren();
+              const a = document.createElement('a'); a.href = d.u; a.setAttribute('role', 'option'); a.textContent = d.t;
+              results.appendChild(a); if (status) status.textContent = '1 result'; return;
+            }
+          }
+        }
         for (const d of docs) {
           const title = (d.t || '').toLowerCase();
           const heads = (d.h || []).join(' ').toLowerCase();
