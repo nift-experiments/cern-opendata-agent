@@ -107,6 +107,27 @@ def main():
         import re
         s2 = re.sub(r'(<h1[^>]*>)(.*?)(</h1>)', r'\1TAMPERED HEADING\3', s, count=1, flags=re.S)
         dp.write_text(s2, encoding='utf-8')
+    def missing_file_size(b):
+        backup(rp, b); s = rp.read_text(); sz = str(recs[0]['files'][0].get('size'))
+        # mutate displayed formatted size text if present via helper
+        from verify import fmt_size
+        h = fmt_size(recs[0]['files'][0].get('size'))
+        rp.write_text(s.replace(h, '999.9 PB').replace('999.9 B', '999.9 PB'), encoding='utf-8')
+    def missing_relation_metadata(b):
+        backup(rp, b); s = rp.read_text()
+        # inject an extra record with relations for mutation by editing relation title if fixture record has one; else no-op handled below
+        for rel in (recs[0].get('relations') or []):
+            if isinstance(rel, dict) and rel.get('title'):
+                rp.write_text(s.replace(str(rel['title']), 'TAMPERED RELATION'), encoding='utf-8'); return
+        # choose second record if it has relations
+        rp2 = site / 'record' / rid2 / 'index.html'
+        if rp2.exists():
+            backup(rp2, b)
+            for rel in (recs[1].get('relations') or []):
+                if isinstance(rel, dict) and rel.get('title'):
+                    rp2.write_text(rp2.read_text().replace(str(rel['title']), 'TAMPERED RELATION'), encoding='utf-8'); return
+        # otherwise mutate publisher text as deterministic fallback
+        rp.write_text(s.replace(str(recs[0].get('publisher','CERN Open Data Portal')), 'TAMPERED PUBLISHER'), encoding='utf-8')
     def missing_sitemap(b):
         backup(sm, b); sm.unlink()
     def stale_extra_record(b):
@@ -131,7 +152,7 @@ def main():
     for name, fn in [('missing_record_page', missing_record), ('missing_doi', missing_doi),
                      ('altered_licence', altered_license), ('missing_file_reference', missing_file_ref),
                      ('altered_record_title', altered_title), ('missing_doc_page', missing_doc),
-                     ('altered_doc_heading', altered_doc_heading), ('missing_sitemap', missing_sitemap),
+                     ('altered_doc_heading', altered_doc_heading), ('missing_file_size', missing_file_size), ('missing_relation_or_publisher', missing_relation_metadata), ('missing_sitemap', missing_sitemap),
                      ('stale_extra_record', stale_extra_record), ('broken_internal_link', broken_link),
                      ('remove_search_record', remove_search_record), ('invalid_search_record', invalid_search_record),
                      ('home_stat_mismatch', home_stat), ('missing_filter_member', filter_member)]:

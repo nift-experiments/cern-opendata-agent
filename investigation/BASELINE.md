@@ -14,8 +14,8 @@ Generation/verification commands are listed in the repository README. Upstream s
 
 ## Verification evidence
 
-0 issues after exhaustive full-corpus verification; 14/14 fixture negative controls detected.
+Round 2 extended verifier: 0 issues over 31,671 routes, 31,494 records, 467,233 file references, 22,695 DOIs, 25,382 licences, 81 docs and 93 facets; negative controls 16/16. Batch limitation as faithful.
 
-## Benchmark evidence (local workstation; not Linode-certified)
+## Benchmark evidence (temporary Linode Round 2 raw samples; R1 local in archive)
 
-Cold build measured 38.17 s on local host (prepare 27.14 s + Nift build 11.02 s); optimized incremental plan shared with faithful (no-change ~0.8 s, doc edit ~1.2 s). Public payload reduced slightly vs faithful; agent adds llms.txt and data/records-index.json.
+Round 2 Linode (raw samples, no 95% CI): cold 84.99-85.83 s (prepare 62.3-62.5 s + Nift build 23.2-23.5 s); settled no-change 0.745-1.026 s (0 rebuilt); doc edit 1.33-1.35 s; filter template approx 0.95 s; prepared-input full build 22.16 s at 130 MB RSS. Public 831.27 MB; generated 502.4 MB; search 13.02 MB. Adds llms.txt and data/records-index.json.

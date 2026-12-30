@@ -23,6 +23,13 @@ def alnum(s):
     return re.sub(r'[^a-z0-9]+', '', (s or '').lower())
 
 
+def fmt_size(n):
+    try: n=float(n)
+    except Exception: return str(n or '')
+    for unit in ('B','KB','MB','GB','TB','PB'):
+        if abs(n)<1024 or unit=='PB': return f'{n:.1f} {unit}' if unit!='B' else f'{int(n)} B'
+        n/=1024.0
+
 def slug(s):
     s = str(s or '').strip().lower().replace('+', '-plus')
     return re.sub(r'[^a-z0-9]+', '-', s).strip('-') or 'unknown'
@@ -195,6 +202,27 @@ def verify(site: Path, records_path: Path, docs_dir: Path):
         files = r.get('files') or []
         if files and f'Files ({len(files)})' not in raw and f'Show {len(files)}' not in raw:
             issues.append({'type': 'missing_file_count', 'recid': rid})
+        # recorded file sizes (formatted) must appear for every referenced file
+        for f in files:
+            if f.get('size') is not None:
+                sh = fmt_size(f.get('size'))
+                if sh not in text:
+                    issues.append({'type': 'missing_file_size', 'recid': rid, 'size': sh}); break
+        # publisher/citation provenance
+        if r.get('publisher') and str(r['publisher']) not in text:
+            issues.append({'type': 'missing_publisher', 'recid': rid})
+        # related-record metadata
+        rels = r.get('relations') or []
+        if isinstance(rels, list):
+            for rel in rels:
+                if isinstance(rel, dict) and rel.get('title') and str(rel['title']) not in text:
+                    issues.append({'type': 'missing_relation_metadata', 'recid': rid}); break
+        uw = r.get('use_with') or {}
+        if isinstance(uw, dict):
+            for link in uw.get('links') or []:
+                if isinstance(link, dict) and link.get('recid'):
+                    if f'Record {link["recid"]}' not in text:
+                        issues.append({'type': 'missing_use_with_relation', 'recid': rid}); break
         # internal links
         for href in re.findall(r'href="([^"]+)"', raw):
             if not href.startswith('/'):

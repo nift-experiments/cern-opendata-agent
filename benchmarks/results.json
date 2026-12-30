@@ -1,12 +1,18 @@
 {
  "repo": "cern-opendata-agent",
  "mode": "agent",
- "host": "local workstation (not Linode-certified)",
+ "host": "Linode g6-dedicated-4 Round 2 raw samples (no 95% CI); Round 1 local measurements in campaign archive",
  "summary": {
-  "cold": 38.17,
-  "noop_optimized": 0.8,
-  "edit_optimized": 1.2
+  "linode_cold": 84.99,
+  "linode_prepare": 62.29,
+  "linode_build": 23.21,
+  "linode_noop": 0.764,
+  "linode_edit": 1.351,
+  "linode_template": 0.95,
+  "linode_prepared_input_build": 22.159,
+  "negative_controls": 16,
+  "local_cold_round1": 38.17
  },
- "details": "Cold build measured 38.17 s on local host (prepare 27.14 s + Nift build 11.02 s); optimized incremental plan shared with faithful (no-change ~0.8 s, doc edit ~1.2 s). Public payload reduced slightly vs faithful; agent adds llms.txt and data/records-index.json.",
+ "details": "Round 2 Linode (raw samples, no 95% CI): cold 84.99-85.83 s (prepare 62.3-62.5 s + Nift build 23.2-23.5 s); settled no-change 0.745-1.026 s (0 rebuilt); doc edit 1.33-1.35 s; filter template approx 0.95 s; prepared-input full build 22.16 s at 130 MB RSS. Public 831.27 MB; generated 502.4 MB; search 13.02 MB. Adds llms.txt and data/records-index.json.",
  "source": "cern-campaign/evidence"
 }

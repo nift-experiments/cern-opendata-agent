@@ -127,7 +127,7 @@ def rich_html(v, depth=0):
     if isinstance(v, list):
         return '<ul>' + ''.join(f'<li>{rich_html(x, depth + 1)}</li>' for x in v) + '</ul>'
     if isinstance(v, dict):
-        if 'recid' in v and len(v) <= 3:
+        if 'recid' in v and len(v) <= 3 and not v.get('title'):
             rid = str(v['recid'])
             if KNOWN_RECIDS and rid not in KNOWN_RECIDS:
                 return f'<a href="https://opendata.cern.ch/record/{attr(rid)}">Record {esc(rid)} (upstream)</a>'
@@ -138,7 +138,7 @@ def rich_html(v, depth=0):
         parts = []
         if v.get('description'):
             parts.append(f'<p>{rich_html(v["description"], depth + 1)}</p>')
-        if v.get('title') and not v.get('description'):
+        if v.get('title'):
             parts.append(f'<p>{esc(str(v["title"]))}</p>')
         for key in ('links', 'files'):
             if isinstance(v.get(key), list):
@@ -288,7 +288,8 @@ def make_record(rec):
     }
 
 
-def convert_docs(docs_dir: Path):
+def convert_docs(docs_dir: Path, cached_routes=None):
+    cached_routes = cached_routes or {}
     out = []
     for jp in sorted(docs_dir.glob('*/*.json')):
         try:
@@ -305,6 +306,13 @@ def convert_docs(docs_dir: Path):
             if not mp.exists():
                 mp = jp.with_suffix('.md')
             md_text = mp.read_text(encoding='utf-8', errors='replace') if mp.exists() else ''
+            doc_hash = sha256_bytes((md_text + json.dumps(meta, sort_keys=True)).encode())
+            cached = cached_routes.get(slug_)
+            if cached and cached.get('doc_hash') == doc_hash and cached.get('body'):
+                rec = dict(cached)
+                rec['source_path'] = jp.relative_to(docs_dir).as_posix()
+                out.append(rec)
+                continue
             md = markdown.Markdown(extensions=MD_EXT, extension_configs=MD_CONF)
             body = md.convert(md_text)
             # Repair two malformed upstream link patterns before canonicalising URLs.
@@ -322,7 +330,7 @@ def convert_docs(docs_dir: Path):
                 'body': body, 'name': f'docs/{slug_}/index', 'url': f'/docs/{slug_}/',
                 'canonical': f'https://opendata.cern.ch/docs/{slug_}',
                 'source_path': jp.relative_to(docs_dir).as_posix(),
-                'doc_hash': sha256_bytes((md_text + json.dumps(meta, sort_keys=True)).encode()),
+                'doc_hash': doc_hash,
             })
     # de-duplicate same slug (keep newest source path stable sorted)
     dedup = {}
@@ -432,7 +440,14 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
     if 'docs' in steps:
         t0 = time.perf_counter()
         if docs_dir and Path(docs_dir).exists():
-            docs = convert_docs(Path(docs_dir))
+            cached_routes = {}
+            for rf in (GEN / 'routes' / 'docs').glob('*/index.json'):
+                try:
+                    r = read_json(rf)
+                    cached_routes[r.get('slug')] = r
+                except Exception:
+                    pass
+            docs = convert_docs(Path(docs_dir), cached_routes)
         else:
             # reuse cached docs route contexts for search/index stages
             docs = [{k: v for k, v in (read_json(p) or {}).items() if k in ('kind','slug','title','url','name','description','doc_hash','doc_type','experiments','tags')}
@@ -654,11 +669,14 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
 def search_entry(route, r):
     if r.get('kind') == 'record':
         rid = str(r.get('recid'))
+        authors = []
+        for a in r.get('authors') or []:
+            authors.append(str(a.get('name', '')) if isinstance(a, dict) else str(a))
         return {'u': f'/record/{rid}/', 't': r.get('title', f'Record {rid}'),
-                'h': [str(x) for x in (r.get('keywords') or [])][:20],
+                'h': [str(x) for x in (r.get('keywords') or [])][:20] + authors[:10],
                 'x': (str(r.get('description', '')) + ' ' + rid + ' ' + str(r.get('doi', '')) + ' ' +
                       ' '.join(r.get('experiments', [])) + ' ' + ' '.join(r.get('collections', [])) + ' ' +
-                      ' '.join(r.get('categories', [])) + ' ' + r.get('license', ''))[:3000]}
+                      ' '.join(r.get('categories', [])) + ' ' + r.get('license', '') + ' ' + ' '.join(authors))[:3000]}
     if r.get('kind') == 'doc':
         heads = [strip_tags(h) for h in re.findall(r'<h[1-3][^>]*>(.*?)</h[1-3]>', r.get('body', ''), flags=re.S)]
         return {'u': r.get('url', route), 't': r.get('title', route), 'h': heads[:40], 'x': (r.get('description', '') + ' ' + strip_tags(r.get('body', ''))[:12000])[:12000]}
