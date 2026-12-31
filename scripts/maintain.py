@@ -237,9 +237,12 @@ def maintain(changes_path: Path, build=True, strategy='auto', records_path=None,
     affected_est = len(touched_ids) + len(rerender_rids)
     total_est = max(1, len(known_before), len(known))
     frac = affected_est / total_est
-    est_targeted = 1.0 + 0.0005 * affected_est + (0.0018 * max(0, affected_est - 8000))
-    est_batched = 3.0 + 0.0005 * affected_est + 10.5
-    est_clean = (16.5 + 10.0) if records_path else float('inf')
+    # Calibrated from the Round 6 measured crossover (affected = unique direct + reverse closure):
+    # targeted incremental scales ~0.9 ms/record; batched full publication ~13.5 s + 0.7 ms/record;
+    # complete clean reconstruction is ~55-72 s including full source re-preparation.
+    est_targeted = 0.6 + 0.0009 * affected_est
+    est_batched = 13.5 + 0.0007 * affected_est
+    est_clean = (55.0 + 0.0002 * affected_est) if records_path else float('inf')
     estimates = {'affected_records': affected_est, 'total_records': total_est, 'affected_fraction': round(frac, 4),
                  'targeted_seconds': round(est_targeted, 2), 'batched_seconds': round(est_batched, 2),
                  'clean_seconds': (round(est_clean, 2) if records_path else None)}
