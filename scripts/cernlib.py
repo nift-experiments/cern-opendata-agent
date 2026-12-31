@@ -3,13 +3,29 @@
 from __future__ import annotations
 import hashlib, json, os, re, tempfile
 from pathlib import Path
+try:
+    import orjson as _orjson
+except Exception:
+    _orjson = None
+
+def loads_json(data):
+    if _orjson is not None:
+        return _orjson.loads(data)
+    if isinstance(data, bytes):
+        data = data.decode('utf-8')
+    return json.loads(data)
+
+def dumps_json(obj):
+    if _orjson is not None:
+        return _orjson.dumps(obj).decode('utf-8')
+    return json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
 
 def read_json(path, default=None):
     p = Path(path)
     if not p.exists():
         return default
     try:
-        return json.loads(p.read_text(encoding='utf-8'))
+        return loads_json(p.read_bytes())
     except Exception:
         return default
 
@@ -23,6 +39,14 @@ def write_text_if_changed(path, text):
     return True
 
 def write_json_if_changed(path, obj, compact=False, indent=1):
+    if _orjson is not None:
+        data = _orjson.dumps(obj)
+        p = Path(path); p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists() and p.read_bytes() == data:
+            return False
+        tmp = p.with_name(p.name + f'.tmp.{os.getpid()}')
+        tmp.write_bytes(data); os.replace(tmp, p)
+        return True
     if compact:
         text = json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
     else:

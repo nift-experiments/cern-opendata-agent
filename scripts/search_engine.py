@@ -18,10 +18,12 @@ def build_db(index_path: Path, exact_path: Path | None, db_path: Path):
     t0 = time.perf_counter()
     data = json.loads(Path(index_path).read_text(encoding='utf-8'))
     docs = data.get('docs', [])
-    if db_path.exists():
-        db_path.unlink()
+    db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(db_path)
+    tmp_path = db_path.with_name(db_path.name + f'.building.{os.getpid()}')
+    try: tmp_path.unlink()
+    except FileNotFoundError: pass
+    con = sqlite3.connect(tmp_path)
     con.execute('PRAGMA journal_mode=OFF')
     con.execute('PRAGMA synchronous=OFF')
     con.execute('PRAGMA temp_store=MEMORY')
@@ -42,11 +44,21 @@ def build_db(index_path: Path, exact_path: Path | None, db_path: Path):
     else:
         ex = {}
     rec_rows = []
+    rec_seen = {}
     for rid, u in (ex.get('records') or {}).items():
-        if u in by_u: rec_rows.append((str(rid), by_u[u]))
+        if u in by_u:
+            key = str(rid).strip()
+            if key in rec_seen and rec_seen[key] != u:
+                raise ValueError(f'ambiguous duplicate record id {key!r}: {rec_seen[key]} vs {u}')
+            rec_seen[key] = u; rec_rows.append((key, by_u[u]))
     doi_rows = []
+    doi_seen = {}
     for doi, u in (ex.get('dois') or {}).items():
-        if u in by_u: doi_rows.append((str(doi).lower(), by_u[u]))
+        if u in by_u:
+            key = str(doi).strip().lower()
+            if key in doi_seen and doi_seen[key] != u:
+                raise ValueError(f'ambiguous duplicate DOI {key!r}: {doi_seen[key]} vs {u}')
+            doi_seen[key] = u; doi_rows.append((key, by_u[u]))
     # fall back to URLs for exact record identifiers when the lookup file is absent
     if not rec_rows:
         for i, d in enumerate(docs):
@@ -58,7 +70,12 @@ def build_db(index_path: Path, exact_path: Path | None, db_path: Path):
     con.commit()
     con.execute('INSERT INTO fts(fts) VALUES("optimize")')
     con.commit()
+    integ = con.execute('PRAGMA integrity_check').fetchone()
+    if not integ or integ[0] != 'ok':
+        con.close(); tmp_path.unlink(missing_ok=True)
+        raise RuntimeError('search database integrity check failed: ' + repr(integ))
     con.close()
+    os.replace(tmp_path, db_path)
     return {'build_seconds': round(time.perf_counter() - t0, 3), 'docs': len(docs),
             'db_bytes': db_path.stat().st_size, 'record_exact': len(rec_rows), 'doi_exact': len(doi_rows)}
 
@@ -72,16 +89,24 @@ def connect(db_path: Path):
 
 
 def _fts_expr(q: str, prefix_last=True):
-    terms = TOKEN_RE.findall(q.lower())
-    if not terms:
+    """Query semantics: unquoted tokens are AND-ed; final unquoted token is
+    prefix-matched when >=3 chars. A double-quoted segment is an exact token
+    phrase. Punctuation is tokenised by the Unicode61 tokenizer."""
+    q = q.strip().lower()
+    if not q:
         return ''
     parts = []
-    for i, t in enumerate(terms):
-        t = t.replace('"', '')
-        if prefix_last and i == len(terms) - 1 and len(t) >= 3:
-            parts.append(f'"{t}"*')
+    raw = re.findall(r'"([^"]*)"|([^\s]+)', q)
+    for i, (phrase, word) in enumerate(raw):
+        if phrase:
+            toks = TOKEN_RE.findall(phrase)
+            if toks:
+                parts.append('"' + ' '.join(toks) + '"')
         else:
-            parts.append(f'"{t}"')
+            toks = TOKEN_RE.findall(word)
+            for j, t in enumerate(toks):
+                is_last = (i == len(raw) - 1 and j == len(toks) - 1)
+                parts.append(f'"{t}"' + ('*' if prefix_last and is_last and len(t) >= 3 else ''))
     return ' AND '.join(parts)
 
 
@@ -117,7 +142,7 @@ def search(con, query: str, limit=50, prefix_last=True):
     if not expr:
         return []
     try:
-        rows = con.execute('SELECT rowid, bm25(fts, 8.0, 4.0, 1.0) AS score FROM fts WHERE fts MATCH ? ORDER BY score LIMIT ?', (expr, limit)).fetchall()
+        rows = con.execute('SELECT fts.rowid, bm25(fts, 8.0, 4.0, 1.0) AS score, d.u FROM fts JOIN docs d ON d.id=fts.rowid WHERE fts MATCH ? ORDER BY score, d.u LIMIT ?', (expr, limit)).fetchall()
     except sqlite3.OperationalError:
         return []
     # BM25 returns smaller (more negative) values for stronger matches; keep that order.

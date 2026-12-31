@@ -13,7 +13,7 @@ from collections import Counter, defaultdict
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cernlib import (read_json, write_json_if_changed, write_text_if_changed,
-                     write_bytes_if_changed, sha256_file, sha256_bytes,
+                     write_bytes_if_changed, sha256_file, sha256_bytes, loads_json, dumps_json,
                      load_manifest, save_manifest, esc, attr, strip_tags)
 try:
     import markdown
@@ -95,10 +95,10 @@ def local_urls(htmltext: str):
 def load_records(path: Path):
     path = Path(path)
     if path.suffix == '.gz':
-        with gzip.open(path, 'rt', encoding='utf-8') as f:
-            d = json.load(f)
+        with gzip.open(path, 'rb') as f:
+            d = loads_json(f.read())
     else:
-        d = json.loads(path.read_text(encoding='utf-8'))
+        d = loads_json(path.read_bytes())
     if isinstance(d, dict) and 'records' in d:
         return d['records'], d
     return d, {'records': d}
@@ -456,6 +456,17 @@ def _record_job(rid):
             search_entry('record/%s/index' % rid, ctx), False)
 
 
+def maintain_render_job(job):
+    rid, rec, route = job
+    ctx = make_record(rec)
+    rf = GEN / 'routes' / (route + '.json')
+    changed = write_json_if_changed(rf, ctx, compact=True)
+    mini = {'title': ctx.get('title', ''), 'type_primary': ctx.get('type_primary', ''),
+            'experiments': ctx.get('experiments', []), 'collections': ctx.get('collections', []),
+            'categories': ctx.get('categories', []), 'license': ctx.get('license', ''), 'url': ctx.get('url', '')}
+    return rid, changed, _record_meta(ctx), ctx_record_deps(ctx), search_entry(route, ctx), mini
+
+
 def convert_docs(docs_dir: Path, cached_routes=None, sources_out=None):
     cached_routes = cached_routes or {}
     out = []
@@ -578,11 +589,11 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                     new_hash[rid] = key
                     if skipped:
                         if rid not in rec_deps_map:
-                            try: rec_deps_map[rid] = ctx_record_deps(json.loads((GEN / 'routes' / 'record' / rid / 'index.json').read_text(encoding='utf-8')))
+                            try: rec_deps_map[rid] = ctx_record_deps(loads_json((GEN / 'routes' / 'record' / rid / 'index.json').read_bytes()))
                             except Exception: rec_deps_map[rid] = []
                         if rid not in meta_map:
                             try:
-                                rctx = json.loads((GEN / 'routes' / 'record' / rid / 'index.json').read_text(encoding='utf-8'))
+                                rctx = loads_json((GEN / 'routes' / 'record' / rid / 'index.json').read_bytes())
                                 meta_map[rid] = _record_meta(rctx)
                             except Exception: pass
                         if rec_deps_map.get(rid): raw_for_deps[rid] = rec_by_id[rid]
@@ -601,11 +612,11 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                 rf = GEN / 'routes' / 'record' / rid / 'index.json'
                 if not force and prev_hash.get(rid) == key and rf.exists():
                     if rid not in rec_deps_map:
-                        try: rec_deps_map[rid] = ctx_record_deps(json.loads(rf.read_text(encoding='utf-8')))
+                        try: rec_deps_map[rid] = ctx_record_deps(loads_json(rf.read_bytes()))
                         except Exception: rec_deps_map[rid] = []
                     if rid not in meta_map:
                         try:
-                            rctx = json.loads(rf.read_text(encoding='utf-8'))
+                            rctx = loads_json(rf.read_bytes())
                             meta_map[rid] = _record_meta(rctx)
                         except Exception: pass
                     if rec_deps_map.get(rid): raw_for_deps[rid] = rec
@@ -738,7 +749,7 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
         else:
             for rf in sorted((GEN / 'routes' / 'record').glob('*/index.json')):
                 try:
-                    rec_summaries.append(json.loads(rf.read_text(encoding='utf-8')))
+                    rec_summaries.append(loads_json(rf.read_bytes()))
                 except Exception:
                     pass
     if 'filters' in steps and not records_cached:
@@ -830,7 +841,7 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
         exact_ok = False
         if exact_path.exists():
             try:
-                ex = json.loads(exact_path.read_text(encoding='utf-8'))
+                ex = loads_json(exact_path.read_bytes())
                 exact_ok = isinstance(ex, dict) and isinstance(ex.get('records'), dict) and isinstance(ex.get('dois'), dict)
             except Exception:
                 exact_ok = False
@@ -854,7 +865,7 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                     if route.startswith('record/') and search_records:
                         continue
                     try:
-                        r = json.loads(rf.read_text(encoding='utf-8'))
+                        r = loads_json(rf.read_bytes())
                     except Exception:
                         continue
                     ent = search_entry(route, r)
@@ -868,13 +879,13 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                         entries.pop(public_url_for_route(route), None)
                         continue
                     try:
-                        r = json.loads(rf.read_text(encoding='utf-8'))
+                        r = loads_json(rf.read_bytes())
                     except Exception:
                         continue
                     ent = search_entry(route, r)
                     if ent: entries[ent['u']] = ent
             docs_out = sorted(entries.values(), key=lambda e: e['u'])
-            write_text_if_changed(pub_search, json.dumps({'version': 1, 'docs': docs_out}, ensure_ascii=False, separators=(',', ':')))
+            write_text_if_changed(pub_search, dumps_json({'version': 1, 'docs': docs_out}))
             mm = locals().get('meta_map') or {}
             if force and mm:
                 rec_map = {rid: f'/record/{rid}/' for rid in sorted(mm)}
@@ -906,7 +917,7 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                 rf = GEN / 'routes' / (route + '.json')
                 title = route
                 if rf.exists():
-                    try: title = json.loads(rf.read_text(encoding='utf-8')).get('title', route)
+                    try: title = loads_json(rf.read_bytes()).get('title', route)
                     except Exception: pass
                 entries[route] = {'name': route, 'title': title, 'template': tpl}
             tracked = [entries[k] for k in sorted(entries)]
