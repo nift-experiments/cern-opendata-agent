@@ -172,8 +172,6 @@
         "scripts/**",
         "templates/**",
         "work/changes.json",
-        "generated/**",
-        ".nift/tracked.json",
         "work/opendata-compact.json.gz",
         "work/sources/opendata-docs/docs/**"
       ],
