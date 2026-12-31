@@ -484,7 +484,7 @@ def maintain(changes_path: Path, build=True, strategy='auto', records_path=None,
     for rid in touched:
         if touched[rid] is None: rec_hash.pop(rid, None)
         else: rec_hash[rid] = record_key(touched[rid])
-    manifest['records']['count'] = len(known); manifest['records_sha'] = None
+    manifest['records']['count'] = len(known)
     manifest['state_digests'] = P.state_digests()
     P.save_manifest(ROOT, manifest)
     build_secs = 0.0; rebuilt = 0
