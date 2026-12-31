@@ -7,7 +7,7 @@ licences, citation/provenance fields, authoritative file references and
 internal link/anchor integrity. Negative controls are separate.
 """
 from __future__ import annotations
-import argparse, gzip, html, json, re, sys, urllib.parse
+import argparse, gzip, html, json, os, re, sys, urllib.parse
 from pathlib import Path
 from collections import defaultdict
 
@@ -99,63 +99,16 @@ def md_headings(body: str):
     return out
 
 
-def verify(site: Path, records_path: Path, docs_dir: Path):
-    site = Path(site)
-    issues = []
-    recs, docs = load_source(records_path, docs_dir)
-    out_files = {}
-    for p in site.rglob('index.html'):
-        rel = p.relative_to(site).as_posix()
-        if rel == 'index.html':
-            u = '/'
-        elif rel.endswith('/index.html'):
-            u = '/' + rel[:-len('index.html')]
-        else:
-            u = '/' + rel
-        out_files[u] = p
-    # expected route set
-    expected = {'/', '/records/', '/docs/'}
-    rec_by_id = {str(r.get('recid')): r for r in recs}
-    for rid in rec_by_id:
-        expected.add(f'/record/{rid}/')
-    for d in docs:
-        expected.add(f'/docs/{d["slug"]}/')
-    # facet routes independent mental model
-    facets = defaultdict(lambda: defaultdict(set))
-    for r in recs:
-        rid = str(r.get('recid'))
-        typ = r.get('type') or {}
-        if isinstance(typ, dict) and typ.get('primary'):
-            facets['type'][slug(typ['primary'])].add(rid)
-        for e in r.get('experiment') or []:
-            facets['experiment'][slug(e)].add(rid)
-        for c in r.get('collections') or []:
-            facets['collection'][slug(c)].add(rid)
-        cats = r.get('categories') or {}
-        if isinstance(cats, dict):
-            cl = ([cats.get('primary')] if cats.get('primary') else []) + list(cats.get('secondary') or [])
-        elif isinstance(cats, list):
-            cl = cats
-        else:
-            cl = [cats] if cats else []
-        for c in cl:
-            if c: facets['category'][slug(c)].add(rid)
-        lic = r.get('license') or {}
-        lv = lic.get('attribution') if isinstance(lic, dict) else lic
-        if lv: facets['license'][slug(lv)].add(rid)
-    for facet, groups in facets.items():
-        for key in groups:
-            expected.add(f'/records/{facet}/{key}/')
-    missing = sorted(expected - set(out_files))
-    extra = sorted(set(out_files) - expected)
-    if missing:
-        issues.append({'type': 'missing_routes', 'count': len(missing), 'sample': missing[:30]})
-    if extra:
-        issues.append({'type': 'extra_routes', 'count': len(extra), 'sample': extra[:30]})
-    #--- exhaustive record checks ---
-    checked_records = 0; file_refs_checked = 0; doi_checked = 0; license_checked = 0
-    for rid, r in rec_by_id.items():
-        p = out_files.get(f'/record/{rid}/')
+_VP_SITE = None
+_VP_OUT = {}
+_VP_RECS = {}
+
+
+def _verify_record_chunk(rids):
+    issues = []; checked_records = 0; file_refs_checked = 0; doi_checked = 0; license_checked = 0
+    for rid in rids:
+        r = _VP_RECS[rid]
+        p = _VP_OUT.get(f'/record/{rid}/')
         if not p:
             continue
         checked_records += 1
@@ -231,10 +184,82 @@ def verify(site: Path, records_path: Path, docs_dir: Path):
             if not path:
                 continue
             if path.endswith('/') or path.endswith('.html'):
-                ok = path in out_files or (site / path.lstrip('/')).exists()
+                ok = path in _VP_OUT or (_VP_SITE / path.lstrip('/')).exists()
                 if not ok:
                     issues.append({'type': 'broken_internal_link', 'route': f'/record/{rid}/', 'href': href})
                     break
+    return issues, checked_records, file_refs_checked, doi_checked, license_checked
+
+
+def verify(site: Path, records_path: Path, docs_dir: Path):
+    site = Path(site)
+    issues = []
+    recs, docs = load_source(records_path, docs_dir)
+    out_files = {}
+    for p in site.rglob('index.html'):
+        rel = p.relative_to(site).as_posix()
+        if rel == 'index.html':
+            u = '/'
+        elif rel.endswith('/index.html'):
+            u = '/' + rel[:-len('index.html')]
+        else:
+            u = '/' + rel
+        out_files[u] = p
+    # expected route set
+    expected = {'/', '/records/', '/docs/'}
+    rec_by_id = {str(r.get('recid')): r for r in recs}
+    for rid in rec_by_id:
+        expected.add(f'/record/{rid}/')
+    for d in docs:
+        expected.add(f'/docs/{d["slug"]}/')
+    # facet routes independent mental model
+    facets = defaultdict(lambda: defaultdict(set))
+    for r in recs:
+        rid = str(r.get('recid'))
+        typ = r.get('type') or {}
+        if isinstance(typ, dict) and typ.get('primary'):
+            facets['type'][slug(typ['primary'])].add(rid)
+        for e in r.get('experiment') or []:
+            facets['experiment'][slug(e)].add(rid)
+        for c in r.get('collections') or []:
+            facets['collection'][slug(c)].add(rid)
+        cats = r.get('categories') or {}
+        if isinstance(cats, dict):
+            cl = ([cats.get('primary')] if cats.get('primary') else []) + list(cats.get('secondary') or [])
+        elif isinstance(cats, list):
+            cl = cats
+        else:
+            cl = [cats] if cats else []
+        for c in cl:
+            if c: facets['category'][slug(c)].add(rid)
+        lic = r.get('license') or {}
+        lv = lic.get('attribution') if isinstance(lic, dict) else lic
+        if lv: facets['license'][slug(lv)].add(rid)
+    for facet, groups in facets.items():
+        for key in groups:
+            expected.add(f'/records/{facet}/{key}/')
+    missing = sorted(expected - set(out_files))
+    extra = sorted(set(out_files) - expected)
+    if missing:
+        issues.append({'type': 'missing_routes', 'count': len(missing), 'sample': missing[:30]})
+    if extra:
+        issues.append({'type': 'extra_routes', 'count': len(extra), 'sample': extra[:30]})
+    #--- exhaustive record checks ---
+    global _VP_SITE, _VP_OUT, _VP_RECS
+    _VP_SITE = site; _VP_OUT = out_files; _VP_RECS = rec_by_id
+    rids = list(rec_by_id)
+    checked_records = 0; file_refs_checked = 0; doi_checked = 0; license_checked = 0
+    workers = int(os.environ.get('NIFT_CERN_WORKERS', str(min(4, os.cpu_count() or 1))))
+    if len(rids) > 200 and workers > 1:
+        import multiprocessing
+        chunks = [rids[i::workers] for i in range(workers)]
+        with multiprocessing.get_context('fork').Pool(workers) as pool:
+            parts = pool.map(_verify_record_chunk, chunks)
+        for pissues, cr, fr, dc, lc in parts:
+            issues.extend(pissues); checked_records += cr; file_refs_checked += fr; doi_checked += dc; license_checked += lc
+    else:
+        pissues, cr, fr, dc, lc = _verify_record_chunk(rids)
+        issues.extend(pissues); checked_records += cr; file_refs_checked += fr; doi_checked += dc; license_checked += lc
     #--- docs checks ---
     checked_docs = 0; doc_headings_checked = 0; doc_code_checked = 0
     for d in docs:

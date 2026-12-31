@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prepare as P
-from cernlib import read_json, write_json_if_changed, write_text_if_changed, esc, attr, loads_json, dumps_json, record_key, sha256_file
+from cernlib import read_json, write_json_if_changed, write_json_direct, write_text_if_changed, esc, attr, loads_json, dumps_json, dumps_json_bytes, record_key, sha256_file
 from prepare import STATE_DIGEST_FILES
 ROOT = Path(__file__).resolve().parents[1]
 GEN = ROOT / 'generated'; PUBLIC = ROOT / 'public'; NIFT = os.environ.get('NIFT_BIN') or shutil.which('nift') or '/home/nick/.local/bin/nift'
@@ -153,14 +153,14 @@ def maintain(changes_path: Path, build=True):
     raw_lines = []
     for rid, rec in touched.items():
         if rec is not None and rec_deps.get(rid):
-            raw_lines.append(rid + '\t' + dumps_json(rec))
+            raw_lines.append(rid.encode() + b'\t' + dumps_json_bytes(rec) + b'\n')
         else:
-            raw_lines.append(rid + '\t' + 'null')
+            raw_lines.append(rid.encode() + b'\t' + b'null\n')
     raw_path = GEN / 'record-raw.jsonl.gz'
     if raw_lines:
         raw_path.parent.mkdir(parents=True, exist_ok=True)
         with open(raw_path, 'ab') as fh:
-            fh.write(gzip.compress(('\n'.join(raw_lines) + '\n').encode(), compresslevel=1, mtime=0))
+            fh.write(gzip.compress(b''.join(raw_lines), compresslevel=1, mtime=0))
     write_json_if_changed(GEN / 'recids.json', sorted(known), compact=True)
     # Reverse dependency closure from pre-batch graph
     reverse_rec = defaultdict(set); reverse_doc = defaultdict(set)

@@ -53,6 +53,20 @@ def write_json_if_changed(path, obj, compact=False, indent=1):
         text = json.dumps(obj, ensure_ascii=False, indent=indent)
     return write_text_if_changed(path, text)
 
+def write_json_direct(path, obj):
+    p = Path(path)
+    data = _orjson.dumps(obj) if _orjson is not None else json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + f'.tmp.{os.getpid()}')
+    tmp.write_bytes(data)
+    os.replace(tmp, p)
+    return True
+
+def dumps_json_bytes(obj):
+    if _orjson is not None:
+        return _orjson.dumps(obj)
+    return json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
 def write_bytes_if_changed(path, data):
     p = Path(path); p.parent.mkdir(parents=True, exist_ok=True)
     if p.exists() and p.read_bytes() == data:
@@ -62,13 +76,15 @@ def write_bytes_if_changed(path, data):
     return True
 
 def sha256_file(path, n=None):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        while True:
-            b = f.read(1 << 20)
-            if not b: break
-            h.update(b)
-    return h.hexdigest()
+    try:
+        with open(path, 'rb') as f:
+            return hashlib.file_digest(f, 'sha256').hexdigest()
+    except Exception:
+        h = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(1 << 20), b''):
+                h.update(chunk)
+        return h.hexdigest()
 
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
@@ -89,11 +105,23 @@ def save_manifest(root, manifest):
 _ESC_MAP = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;'})
 _ATTR_MAP = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#x27;'})
 
+from functools import lru_cache
+
+@lru_cache(maxsize=65536)
+def _esc_short(t):
+    return t.translate(_ESC_MAP)
+
+@lru_cache(maxsize=32768)
+def _attr_short(t):
+    return t.translate(_ATTR_MAP)
+
 def esc(s):
-    return str(s or '').translate(_ESC_MAP)
+    t = str(s or '')
+    return _esc_short(t) if len(t) <= 96 else t.translate(_ESC_MAP)
 
 def attr(s):
-    return str(s or '').translate(_ATTR_MAP)
+    t = str(s or '')
+    return _attr_short(t) if len(t) <= 96 else t.translate(_ATTR_MAP)
 
 _WS_RE = re.compile(r'\s+')
 _TAG_RE = re.compile(r'<[^>]+>')

@@ -11,8 +11,8 @@ from pathlib import Path
 from collections import Counter, defaultdict
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cernlib import (read_json, write_json_if_changed, write_text_if_changed,
-                     write_bytes_if_changed, sha256_file, sha256_bytes, loads_json, dumps_json,
+from cernlib import (read_json, write_json_if_changed, write_json_direct, write_text_if_changed,
+                     write_bytes_if_changed, sha256_file, sha256_bytes, loads_json, dumps_json, dumps_json_bytes,
                      load_manifest, save_manifest, esc, attr, strip_tags, record_key)
 STATE_DIGEST_FILES = ('generated/records-meta.json','generated/deps.json','generated/facets-state.json','generated/recids.json','generated/record-raw.jsonl.gz','generated/docs-meta.json','generated/doc-sources.json','public/search-index.json','public/search-exact.json','public/sitemap.xml','.nift/tracked.json')
 
@@ -342,7 +342,7 @@ def make_record(rec, rec_key=None):
         'files_checksums': ' '.join(f.get('checksum', '') for f in files[:0]),
         'relation_blocks': [{'label': l, 'html': h} for l, h in relation_blocks],
         'extras': extras, 'authors': authors, 'citation': citation,
-        'jsonld': json.dumps(jsonld_obj, ensure_ascii=False).replace('</', '<\\/'),
+        'jsonld': dumps_json(jsonld_obj).replace('</', '<\\/'),
         'source_url': f"https://github.com/cernopendata/opendata.cern.ch/blob/{META.get('commit','')}/data/records/",
         'record_hash': rec_key or record_key(rec),
     }
@@ -506,7 +506,10 @@ def _record_job(rid):
     if not _RECORD_WORK['force'] and _RECORD_WORK['prev_hash'].get(rid) == key and rf.exists():
         return (rid, key, None, None, False, None, True)
     ctx = make_record(rec, key)
-    changed = write_json_if_changed(rf, ctx, compact=True)
+    if _RECORD_WORK.get('direct'):
+        changed = write_json_direct(rf, ctx)
+    else:
+        changed = write_json_if_changed(rf, ctx, compact=True)
     return (rid, key, _record_meta(ctx), ctx_record_deps(ctx), changed,
             search_entry('record/%s/index' % rid, ctx), False)
 
@@ -515,7 +518,7 @@ def maintain_render_job(job):
     rid, rec, route = job
     ctx = make_record(rec, record_key(rec))
     rf = GEN / 'routes' / (route + '.json')
-    changed = write_json_if_changed(rf, ctx, compact=True)
+    changed = write_json_direct(rf, ctx)
     mini = {'title': ctx.get('title', ''), 'type_primary': ctx.get('type_primary', ''),
             'experiments': ctx.get('experiments', []), 'collections': ctx.get('collections', []),
             'categories': ctx.get('categories', []), 'license': ctx.get('license', ''), 'url': ctx.get('url', '')}
@@ -637,7 +640,7 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
         _t_work = time.perf_counter()
         if use_parallel:
             _RECORD_WORK.clear()
-            _RECORD_WORK.update({'records': rec_by_id, 'gen': GEN, 'force': force, 'prev_hash': prev_hash})
+            _RECORD_WORK.update({'records': rec_by_id, 'gen': GEN, 'force': force, 'prev_hash': prev_hash, 'direct': True})
             rids = [str(r.get('recid')) for r in records]
             import multiprocessing
             from concurrent.futures import ProcessPoolExecutor
@@ -722,13 +725,11 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
             # deterministic store of raw source only for records whose page can depend on known-record membership
             chunks = []
             for rid in sorted(raw_for_deps):
-                chunks.append((rid + '\t' + dumps_json(raw_for_deps[rid]) + '\n').encode())
-            import io
+                chunks.append(rid.encode() + b'\t' + dumps_json_bytes(raw_for_deps[rid]) + b'\n')
             raw_bytes = gzip.compress(b''.join(chunks), compresslevel=1, mtime=0)
             write_bytes_if_changed(raw_path, raw_bytes)
         elif raw_for_deps:
-            import io
-            payload = b''.join((rid + '\t' + dumps_json(rec) + '\n').encode() for rid, rec in raw_for_deps.items())
+            payload = b''.join(rid.encode() + b'\t' + dumps_json_bytes(rec) + b'\n' for rid, rec in raw_for_deps.items())
             with open(raw_path, 'ab') as fh:
                 fh.write(gzip.compress(payload, compresslevel=1, mtime=0))
         prev['hash'] = new_hash; prev['count'] = len(new_hash); prev['deleted'] = deleted_ids
@@ -1044,7 +1045,8 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                     write_json_if_changed(PUBLIC / 'data' / 'records-index.json', ridx, compact=True)
             result['extras'] = {'sitemap_urls': len(urls), 'seconds': round(time.perf_counter() - t0, 3)}
         manifest['docs_extras_sig'] = docs_sig
-    manifest['state_digests'] = state_digests()
+    if force or changed_routes or not isinstance(manifest.get('state_digests'), dict) or not manifest.get('state_digests'):
+        manifest['state_digests'] = state_digests()
     save_manifest(ROOT, manifest)
     result['total_seconds'] = round(time.perf_counter() - t_all, 3)
     return result
