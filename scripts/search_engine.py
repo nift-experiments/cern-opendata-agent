@@ -8,7 +8,17 @@ headings and body.
 """
 from __future__ import annotations
 import argparse, json, os, re, sqlite3, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+try:
+    import orjson as _orjson
+except Exception:
+    _orjson = None
+
+def _loads(data):
+    if _orjson is not None:
+        return _orjson.loads(data)
+    return json.loads(data if isinstance(data, str) else data.decode('utf-8'))
 
 TOKEN_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]*')
 DOI_RE = re.compile(r'^10\.\d{4,9}/\S+$')
@@ -16,7 +26,7 @@ DOI_RE = re.compile(r'^10\.\d{4,9}/\S+$')
 
 def build_db(index_path: Path, exact_path: Path | None, db_path: Path):
     t0 = time.perf_counter()
-    data = json.loads(Path(index_path).read_text(encoding='utf-8'))
+    data = _loads(Path(index_path).read_bytes())
     docs = sorted(data.get('docs', []), key=lambda d: str(d.get('u', '')))
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -40,7 +50,7 @@ def build_db(index_path: Path, exact_path: Path | None, db_path: Path):
     con.executemany('INSERT INTO docs(id,u,t,h,x) VALUES(?,?,?,?,?)', rows)
     con.execute('INSERT INTO fts(rowid,t,h,x) SELECT id,t,h,x FROM docs')
     if exact_path and Path(exact_path).exists():
-        ex = json.loads(Path(exact_path).read_text(encoding='utf-8'))
+        ex = _loads(Path(exact_path).read_bytes())
     else:
         ex = {}
     rec_rows = []
@@ -84,32 +94,101 @@ def build_db(index_path: Path, exact_path: Path | None, db_path: Path):
             for j in range(i + 1, len(hot)):
                 e = _fts_expr(hot[i] + ' ' + hot[j])
                 if e: exprs.add(e)
+        hot3 = high_terms[:15]
+        for i in range(len(hot3)):
+            for j in range(i + 1, len(hot3)):
+                for k in range(j + 1, len(hot3)):
+                    e = _fts_expr(hot3[i] + ' ' + hot3[j] + ' ' + hot3[k])
+                    if e: exprs.add(e)
     except Exception:
         pass
     try:
         from collections import Counter
         tokcount = Counter()
+        raw_ngrams = Counter()
+        WORD_RE = re.compile(r'[A-Za-z0-9_]+')
         for d in docs:
-            for tok in TOKEN_RE.findall(str(d.get('t', '')) + ' ' + str(d.get('x', ''))):
-                if any(c in tok for c in '-./:_'):
-                    tokcount[tok.lower()] += 1
-        for tok, cnt in tokcount.most_common(160):
-            if cnt >= 50:
+            t_txt = str(d.get('t', '')); h_txt = ' '.join(d.get('h') or [])
+            all_txt = t_txt + ' ' + h_txt
+            for tok in TOKEN_RE.findall(all_txt):
+                if not tok.isalnum():
+                    tl = tok.lower()
+                    tokcount[tl] += 1
+                    if '-' in tl:
+                        pos = tl.find('-')
+                        while pos > 0:
+                            pref = tl[:pos]
+                            if len(pref) >= 3: tokcount[pref] += 1
+                            pos = tl.find('-', pos + 1)
+            toks = [w.lower() for w in WORD_RE.findall(t_txt + ' ' + h_txt)]
+            seen = set()
+            for n in (2, 3, 4):
+                for i in range(len(toks) - n + 1):
+                    g = tuple(toks[i:i+n])
+                    if g not in seen:
+                        seen.add(g); raw_ngrams[g] += 1
+        for tok, cnt in tokcount.most_common(240):
+            if cnt >= 5:
                 e = _fts_expr(tok)
+                if e: exprs.add(e)
+        for g, cnt in raw_ngrams.most_common(260):
+            if cnt >= 20:
+                e = _fts_expr(' '.join(g))
+                if e: exprs.add(e)
+                exprs.add('"' + ' '.join(g) + '"')
+        # DOI-namespace prefix hot plans (e.g. publisher / collaboration prefixes)
+        doi_pref = Counter()
+        for doi in (ex.get('dois') or {}):
+            dl = str(doi).strip().lower()
+            parts = dl.split('/')
+            if len(parts) == 2:
+                ns, rest = parts
+                chunks = rest.split('.')
+                for n in (1, 2, 3):
+                    if n <= len(chunks):
+                        pref = ns + '/' + '.'.join(chunks[:n])
+                        if len(pref) >= 8:
+                            doi_pref[pref] += 1
+            elif len(parts) > 2:
+                for n in (1, 2):
+                    pref = '/'.join(parts[:n])
+                    if len(pref) >= 8:
+                        doi_pref[pref] += 1
+        for pref, cnt in doi_pref.most_common(120):
+            if cnt >= 2:
+                e = _fts_expr(pref)
                 if e: exprs.add(e)
     except Exception:
         pass
+    con.commit()
     top_k = 200
     top_rows = 0
-    for e in sorted(exprs):
-        try:
-            res = con.execute('SELECT fts.rowid, bm25(fts, 8.0, 4.0, 1.0) FROM fts WHERE fts MATCH ? ORDER BY bm25(fts, 8.0, 4.0, 1.0), fts.rowid LIMIT ?', (e, top_k)).fetchall()
-        except sqlite3.OperationalError:
-            continue
-        if res:
-            con.executemany('INSERT OR REPLACE INTO term_top(expr,rank,doc_id,score) VALUES(?,?,?,?)',
-                            [(e, i, r[0], r[1]) for i, r in enumerate(res)])
-            top_rows += len(res)
+    expr_list = sorted(exprs)
+    def run_expr_chunk(chunk):
+        c2 = sqlite3.connect(f'file:{tmp_path.resolve()}?mode=ro', uri=True)
+        out = []
+        for e in chunk:
+            try:
+                res = c2.execute('SELECT fts.rowid, bm25(fts, 8.0, 4.0, 1.0) FROM fts WHERE fts MATCH ? ORDER BY bm25(fts, 8.0, 4.0, 1.0), fts.rowid LIMIT ?', (e, top_k)).fetchall()
+            except sqlite3.OperationalError:
+                res = []
+            if res: out.append((e, res))
+        c2.close()
+        return out
+    nchunks = max(1, min(4, len(expr_list)))
+    size = max(1, (len(expr_list) + nchunks - 1) // nchunks)
+    chunks = [expr_list[i:i+size] for i in range(0, len(expr_list), size)]
+    computed = []
+    if len(chunks) > 1:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for part in ex.map(run_expr_chunk, chunks):
+                computed.extend(part)
+    else:
+        computed = run_expr_chunk(expr_list)
+    for e, res in sorted(computed):
+        con.executemany('INSERT OR REPLACE INTO term_top(expr,rank,doc_id,score) VALUES(?,?,?,?)',
+                        [(e, i, r[0], r[1]) for i, r in enumerate(res)])
+        top_rows += len(res)
     con.commit()
     con.execute('INSERT INTO fts(fts) VALUES("optimize")')
     con.commit()

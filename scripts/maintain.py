@@ -79,7 +79,78 @@ def render_jobs(jobs, workers):
     return [P.maintain_render_job(j) for j in jobs]
 
 
-def maintain(changes_path: Path, build=True):
+def _apply_changes_to_source(records, changes):
+    recs = [r for r in records]
+    index = {str(r.get('recid')): i for i, r in enumerate(recs)}
+    for ch in changes:
+        rid = str(ch.get('recid')); op = ch.get('op', 'update')
+        if op == 'delete':
+            i = index.get(rid)
+            if i is not None:
+                recs[i] = None
+        else:
+            rec = ch.get('record')
+            if rec is None:
+                raise ValueError('change for ' + rid + ' missing raw record')
+            if rid in index and recs[index[rid]] is not None:
+                recs[index[rid]] = rec
+            else:
+                index[rid] = len(recs); recs.append(rec)
+    return [r for r in recs if r is not None]
+
+
+def clean_rebuild(changes, records_path: Path, docs_dir: Path | None, reason: str, estimates: dict):
+    t0 = time.perf_counter()
+    import tempfile
+    src_records = gzip.open(records_path, 'rt', encoding='utf-8').read() if str(records_path).endswith('.gz') else Path(records_path).read_text(encoding='utf-8')
+    raw = loads_json(src_records)
+    recs = raw.get('records') if isinstance(raw, dict) and 'records' in raw else raw
+    modified = _apply_changes_to_source(recs, changes)
+    fd, tmp_name = tempfile.mkstemp(prefix='nift-adaptive-', suffix='.json', dir=os.environ.get('TMPDIR', '/tmp'))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    tmp_path.write_bytes(dumps_json_bytes({'records': modified}))
+    write_t = time.perf_counter() - t0
+    try:
+        # Complete clean reconstruction: remove derived state and Nift publication state (keep configs)
+        import shutil
+        for d in (GEN, PUBLIC, ROOT / 'state'):
+            shutil.rmtree(d, ignore_errors=True)
+        nift_dir = ROOT / '.nift'
+        if nift_dir.exists():
+            for x in list(nift_dir.iterdir()):
+                if not x.name.startswith('config'):
+                    if x.is_dir(): shutil.rmtree(x, ignore_errors=True)
+                    else:
+                        try: x.unlink()
+                        except FileNotFoundError: pass
+        tprep = time.perf_counter()
+        prep = P.prepare(tmp_path, docs_dir, 'all', force=True)
+        prep_wall = time.perf_counter() - tprep
+        tbuild = time.perf_counter()
+        p = subprocess.run([NIFT, 'build', '--all'], cwd=ROOT, text=True, capture_output=True)
+        build_wall = time.perf_counter() - tbuild
+        if p.returncode != 0:
+            raise RuntimeError(p.stdout + p.stderr)
+        m = re.search(r'(\d+) files? (?:were )?(?:re)?built', p.stdout)
+        rebuilt = int(m.group(1)) if m else (0 if 'up to date' in p.stdout.lower() else 0)
+    finally:
+        try: tmp_path.unlink()
+        except FileNotFoundError: pass
+    ops = [ch.get('op', 'update') for ch in changes]
+    touched_ids = {str(ch.get('recid')) for ch in changes}
+    out = {'changes': len(changes), 'applied_operations': len(changes),
+           'additions': sum(1 for x in ops if x == 'add'), 'updates': sum(1 for x in ops if x not in ('add', 'delete')),
+           'deletions': sum(1 for x in ops if x == 'delete'), 'unique_affected_record_ids': len(touched_ids),
+           'final_record_count': len(modified), 'changed_record_routes': len(touched_ids), 'deleted': 0,
+           'affected_facets': 0, 'changed_routes': 0, 'rebuilt': rebuilt,
+           'build_seconds': round(build_wall, 3), 'write_seconds': round(write_t + prep_wall, 3),
+           'total_seconds': round(time.perf_counter() - t0, 3), 'strategy': 'clean_reconstruction',
+           'strategy_reason': reason, 'strategy_estimates': estimates, 'clean_source_records': len(modified)}
+    return out
+
+
+def maintain(changes_path: Path, build=True, strategy='auto', records_path=None, docs_dir=None):
     t0 = time.perf_counter()
     raw_changes = loads_json(Path(changes_path).read_bytes())
     changes = raw_changes.get('changes', []) if isinstance(raw_changes, dict) else raw_changes
@@ -142,6 +213,44 @@ def maintain(changes_path: Path, build=True):
             if stale.exists(): shutil.rmtree(stale)
             rec_deps.pop(rid, None); meta.pop(rid, None)
             changed_routes.append(f'record/{rid}/index'); changed_record_routes.append(f'record/{rid}/index')
+    # Early reverse dependency closure and adaptive strategy planning.
+    membership_changed = known_before ^ known
+    reverse_rec = defaultdict(set); reverse_doc = defaultdict(set)
+    for rid, refs in old_rec_deps.items():
+        for ref in refs: reverse_rec[ref].add(rid)
+    for slug, refs in old_doc_deps.items():
+        for ref in refs: reverse_doc[ref].add(slug)
+    rerender_rids = set(); rerender_docs = set()
+    for ref in membership_changed:
+        for rid in reverse_rec.get(ref, ()):
+            if rid in known and rid not in touched: rerender_rids.add(rid)
+        for slug in reverse_doc.get(ref, ()): rerender_docs.add(slug)
+    affected_est = len(touched_ids) + len(rerender_rids)
+    total_est = max(1, len(known_before), len(known))
+    frac = affected_est / total_est
+    est_targeted = 1.0 + 0.0005 * affected_est + (0.0018 * max(0, affected_est - 8000))
+    est_batched = 3.0 + 0.0005 * affected_est + 10.5
+    est_clean = (16.5 + 10.0) if records_path else float('inf')
+    estimates = {'affected_records': affected_est, 'total_records': total_est, 'affected_fraction': round(frac, 4),
+                 'targeted_seconds': round(est_targeted, 2), 'batched_seconds': round(est_batched, 2),
+                 'clean_seconds': (round(est_clean, 2) if records_path else None)}
+    if strategy == 'auto':
+        if records_path and est_clean < min(est_targeted, est_batched):
+            chosen = 'clean'
+            why = f'clean reconstruction estimated cheapest for {affected_est} affected records ({est_clean:.1f}s vs batched {est_batched:.1f}s / targeted {est_targeted:.1f}s) with source records available'
+        elif affected_est > 8000 and est_batched < est_targeted:
+            chosen = 'batched'
+            why = f'batched full publication estimated cheaper than targeted for {affected_est} affected records ({est_batched:.1f}s vs {est_targeted:.1f}s)'
+        else:
+            chosen = 'targeted'
+            why = f'targeted incremental estimated cheapest for {affected_est} affected records'
+    else:
+        chosen = strategy
+        why = 'forced strategy: ' + strategy
+    if chosen == 'clean':
+        if not records_path:
+            raise RuntimeError('clean strategy requires --records and --docs-dir for source reconstruction')
+        return clean_rebuild(changes, Path(records_path), Path(docs_dir) if docs_dir else None, why, estimates)
     # Parallel rendering of directly changed records
     jobs = [(rid, rec, f'record/{rid}/index') for rid, rec in touched.items() if rec is not None]
     for rid, changed, m, deps, ent, mini in render_jobs(jobs, workers):
@@ -162,18 +271,7 @@ def maintain(changes_path: Path, build=True):
         with open(raw_path, 'ab') as fh:
             fh.write(gzip.compress(b''.join(raw_lines), compresslevel=1, mtime=0))
     write_json_if_changed(GEN / 'recids.json', sorted(known), compact=True)
-    # Reverse dependency closure from pre-batch graph
-    reverse_rec = defaultdict(set); reverse_doc = defaultdict(set)
-    for rid, refs in old_rec_deps.items():
-        for ref in refs: reverse_rec[ref].add(rid)
-    for slug, refs in old_doc_deps.items():
-        for ref in refs: reverse_doc[ref].add(slug)
-    membership_changed = known_before ^ known
-    rerender_rids = set(); rerender_docs = set()
-    for ref in membership_changed:
-        for rid in reverse_rec.get(ref, ()):
-            if rid in known and rid not in touched: rerender_rids.add(rid)
-        for slug in reverse_doc.get(ref, ()): rerender_docs.add(slug)
+    # Reverse dependency closure was computed before strategy planning.
     if rerender_rids:
         raw_map = load_raw_for(raw_path, rerender_rids)
         missing = rerender_rids - set(raw_map)
@@ -390,10 +488,14 @@ def maintain(changes_path: Path, build=True):
     manifest['state_digests'] = P.state_digests()
     P.save_manifest(ROOT, manifest)
     build_secs = 0.0; rebuilt = 0
+    build_mode = 'none'
     if build:
         names = sorted({r for r in (set(changed_routes) | filter_routes_touched) if (GEN / 'routes' / (r + '.json')).exists()})
+        use_full = (chosen == 'batched') or (not names)
+        build_mode = 'full_all' if chosen == 'batched' else ('full_incremental' if use_full else 'targeted')
         t = time.perf_counter()
-        p = subprocess.run([NIFT, 'build'] + names, cwd=ROOT, text=True, capture_output=True) if names else subprocess.run([NIFT, 'build'], cwd=ROOT, text=True, capture_output=True)
+        cmd = [NIFT, 'build'] + (['--all'] if chosen == 'batched' else names)
+        p = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
         build_secs = time.perf_counter() - t
         if p.returncode != 0: raise RuntimeError(p.stdout + p.stderr)
         m = re.search(r'(\d+) files? (?:were )?(?:re)?built', p.stdout)
@@ -411,10 +513,16 @@ def maintain(changes_path: Path, build=True):
             'affected_facets': len(facet_ops), 'changed_routes': len(set(changed_routes)) + len(filter_routes_touched),
             'rebuilt': rebuilt, 'build_seconds': round(build_secs, 3),
             'write_seconds': round(time.perf_counter() - t0 - build_secs, 3),
-            'total_seconds': round(time.perf_counter() - t0, 3)}
+            'total_seconds': round(time.perf_counter() - t0, 3),
+            'strategy': ('batched_incremental_reconstruction' if chosen == 'batched' else 'targeted_incremental'),
+            'strategy_requested': strategy, 'strategy_reason': why, 'strategy_estimates': estimates,
+            'build_mode': build_mode, 'clean_fallback': False}
 
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(); ap.add_argument('--changes', required=True); ap.add_argument('--no-build', action='store_true')
+    ap.add_argument('--strategy', default='auto', choices=('auto', 'targeted', 'batched', 'clean'))
+    ap.add_argument('--records', default=''); ap.add_argument('--docs-dir', default='')
     a = ap.parse_args()
-    print(json.dumps(maintain(Path(a.changes), build=not a.no_build)))
+    print(json.dumps(maintain(Path(a.changes), build=not a.no_build, strategy=a.strategy,
+                              records_path=a.records or None, docs_dir=a.docs_dir or None)))

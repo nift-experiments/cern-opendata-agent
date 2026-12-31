@@ -5,10 +5,11 @@
     "output-dir": "public/",
     "output-ext": ".html",
     "default-template": "templates/record.html",
-    "build-threads": 4,
+    "build-threads": 16,
     "incremental-mode": "hybrid",
     "minify-exts": [],
-    "optional-content": true
+    "optional-content": true,
+    "template-engine": "vm"
   },
   "tasks": {
     "validate-sources": {
@@ -164,7 +165,7 @@
       "cache": false
     },
     "maintain": {
-      "command": "python3 scripts/maintain.py --changes work/changes.json",
+      "command": "python3 scripts/maintain.py --changes work/changes.json --strategy auto --records work/opendata-compact.json.gz --docs-dir work/sources/opendata-docs/docs",
       "dependsOn": [
         "validate-sources"
       ],
@@ -173,7 +174,9 @@
         "templates/**",
         "work/changes.json",
         "generated/**",
-        ".nift/tracked.json"
+        ".nift/tracked.json",
+        "work/opendata-compact.json.gz",
+        "work/sources/opendata-docs/docs/**"
       ],
       "outputs": [],
       "cache": false

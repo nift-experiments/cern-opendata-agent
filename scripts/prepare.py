@@ -71,6 +71,8 @@ def slug(s):
 
 def local_urls(htmltext: str):
     """Give CERN Open Data internal links their published trailing-slash routes."""
+    if 'href=' not in htmltext and 'src=' not in htmltext:
+        return htmltext
     def fix(m):
         tag, q, val = m.group(1), m.group(2), m.group(3)
         # Authoritative file/download endpoints remain on the upstream portal.
@@ -97,7 +99,7 @@ def local_urls(htmltext: str):
                 return m.group(0)
             return f'{tag}={q}https://opendata.cern.ch{val}{q}'
         return m.group(0)
-    return re.sub(r'\b(href|src)=(["\'])([^"\']*)\2', fix, htmltext)
+    return LINK_ATTR_RE.sub(fix, htmltext)
 
 
 def load_records(path: Path):
@@ -221,7 +223,7 @@ _RECORD_PARTS = re.split(r'(\{title\}|\{description\}|\{canonical\}|\{jsonld\}|\
 def render_record_page(title, description, canonical, jsonld, recid, body_html):
     vals = {'{title}': esc(title), '{description}': attr(description), '{canonical}': attr(canonical),
             '{jsonld}': jsonld, '{recid_esc}': esc(recid), '{recid_attr}': attr(recid), '{body_html}': body_html}
-    return ''.join(vals.get(part, part) for part in _RECORD_PARTS)
+    return ''.join([vals.get(part, part) for part in _RECORD_PARTS])
 
 
 def make_record(rec, rec_key=None):
@@ -383,46 +385,44 @@ def ctx_record_deps(ctx):
 
 
 def render_record_body(ctx):
-    def e(v): return esc(str(v or ''))
-    def a(v): return attr(str(v or ''))
-    rid = e(ctx.get('recid'))
+    rid = esc(ctx.get('recid'))
     h = []
-    h.append(f'<p class="kicker">CERN Open Data record <strong>#{rid}</strong> · {e(ctx.get("type_primary"))}')
+    h.append(f'<p class="kicker">CERN Open Data record <strong>#{rid}</strong> · {esc(ctx.get("type_primary"))}')
     if ctx.get('type_secondary_html'):
         h.append(f' · {ctx["type_secondary_html"]}')
     h.append('</p>')
-    h.append(f'<h1>{e(ctx.get("title"))}</h1>')
+    h.append(f'<h1>{esc(ctx.get("title"))}</h1>')
     if ctx.get('title_additional'):
-        h.append(f'<p class="subtitle">{e(ctx.get("title_additional"))}</p>')
+        h.append(f'<p class="subtitle">{esc(ctx.get("title_additional"))}</p>')
     h.append(f'<div class="record-abstract">{ctx.get("abstract_html", "")}</div>')
     h.append('<section class="meta-grid" aria-label="Record metadata">\n  <dl>\n')
     h.append(f'    <dt>Record ID</dt><dd>{rid}</dd>\n')
     if ctx.get('doi'):
-        h.append(f'    <dt>DOI</dt><dd><a href="https://doi.org/{a(ctx.get("doi"))}">{e(ctx.get("doi"))}</a></dd>\n')
+        h.append(f'    <dt>DOI</dt><dd><a href="https://doi.org/{attr(ctx.get("doi"))}">{esc(ctx.get("doi"))}</a></dd>\n')
     if ctx.get('license'):
         if ctx.get('license_url'):
-            h.append(f'    <dt>Licence</dt><dd><a href="{a(ctx.get("license_url"))}">{e(ctx.get("license"))}</a></dd>\n')
+            h.append(f'    <dt>Licence</dt><dd><a href="{attr(ctx.get("license_url"))}">{esc(ctx.get("license"))}</a></dd>\n')
         else:
-            h.append(f'    <dt>Licence</dt><dd>{e(ctx.get("license"))}</dd>\n')
-    h.append(f'    <dt>Type</dt><dd>{e(ctx.get("type_primary"))}')
+            h.append(f'    <dt>Licence</dt><dd>{esc(ctx.get("license"))}</dd>\n')
+    h.append(f'    <dt>Type</dt><dd>{esc(ctx.get("type_primary"))}')
     if ctx.get('type_secondary_html'):
         h.append(f' <span class="muted">({ctx["type_secondary_html"]})</span>')
     h.append('</dd>\n')
     if ctx.get('experiments_html'):
         h.append(f'    <dt>Experiment</dt><dd>{ctx["experiments_html"]}</dd>\n')
     if ctx.get('collaboration'):
-        h.append(f'    <dt>Collaboration</dt><dd>{e(ctx.get("collaboration"))}')
+        h.append(f'    <dt>Collaboration</dt><dd>{esc(ctx.get("collaboration"))}')
         if ctx.get('collaboration_html'):
             h.append(f' · {ctx["collaboration_html"]}')
         h.append('</dd>\n')
     if ctx.get('accelerator'):
-        h.append(f'    <dt>Accelerator</dt><dd>{e(ctx.get("accelerator"))}</dd>\n')
+        h.append(f'    <dt>Accelerator</dt><dd>{esc(ctx.get("accelerator"))}</dd>\n')
     if ctx.get('date_published'):
-        h.append(f'    <dt>Date published</dt><dd>{e(ctx.get("date_published"))}</dd>\n')
+        h.append(f'    <dt>Date published</dt><dd>{esc(ctx.get("date_published"))}</dd>\n')
     if ctx.get('date_created_text'):
-        h.append(f'    <dt>Date created</dt><dd>{e(ctx.get("date_created_text"))}</dd>\n')
+        h.append(f'    <dt>Date created</dt><dd>{esc(ctx.get("date_created_text"))}</dd>\n')
     if ctx.get('date_reprocessed'):
-        h.append(f'    <dt>Date reprocessed</dt><dd>{e(ctx.get("date_reprocessed"))}</dd>\n')
+        h.append(f'    <dt>Date reprocessed</dt><dd>{esc(ctx.get("date_reprocessed"))}</dd>\n')
     if ctx.get('collections_html'):
         h.append(f'    <dt>Collections</dt><dd>{ctx["collections_html"]}</dd>\n')
     if ctx.get('categories_html'):
@@ -430,46 +430,53 @@ def render_record_body(ctx):
     if ctx.get('keywords_html'):
         h.append(f'    <dt>Keywords</dt><dd>{ctx["keywords_html"]}</dd>\n')
     if ctx.get('formats_text'):
-        h.append(f'    <dt>Formats</dt><dd>{e(ctx.get("formats_text"))}</dd>\n')
+        h.append(f'    <dt>Formats</dt><dd>{esc(ctx.get("formats_text"))}</dd>\n')
     if ctx.get('number_events'):
         h.append(f'    <dt>Events</dt><dd>{ctx.get("number_events")}</dd>\n')
     h.append(f'    <dt>Files</dt><dd>{ctx.get("files_count", 0)}')
     if ctx.get('size'):
-        h.append(f' · {e(ctx.get("size_h"))}')
+        h.append(f' · {esc(ctx.get("size_h"))}')
     h.append('</dd>\n')
-    h.append(f'    <dt>Publisher</dt><dd>{e(ctx.get("publisher"))}</dd>\n')
+    h.append(f'    <dt>Publisher</dt><dd>{esc(ctx.get("publisher"))}</dd>\n')
     h.append('  </dl>\n</section>\n')
-    h.append(f'<section class="citation"><h2>Citation</h2><p>{e(ctx.get("citation"))}</p></section>\n')
+    h.append(f'<section class="citation"><h2>Citation</h2><p>{esc(ctx.get("citation"))}</p></section>\n')
     if ctx.get('relation_blocks'):
         h.append('<section><h2>Related resources and usage</h2>')
         for b in ctx['relation_blocks']:
-            h.append(f'<div class="relation-block"><h3>{e(b.get("label"))}</h3>{b.get("html", "")}</div>')
+            h.append(f'<div class="relation-block"><h3>{esc(b.get("label"))}</h3>{b.get("html", "")}</div>')
         h.append('</section>\n')
     if ctx.get('extras'):
         h.append('<section><h2>Additional scientific metadata</h2><dl class="extras">')
         for ex in ctx['extras']:
-            h.append(f'<dt>{e(ex.get("label"))}</dt><dd>{ex.get("html", "")}</dd>')
+            h.append(f'<dt>{esc(ex.get("label"))}</dt><dd>{ex.get("html", "")}</dd>')
         h.append('</dl></section>\n')
     fc = int(ctx.get('files_count') or 0)
     h.append(f'<section><h2>Files ({fc})</h2>\n')
     if fc == 0:
         h.append('<p>No file records are attached to this metadata record.</p>\n')
     else:
-        h.append(f'<details><summary>Show {fc} authoritative file references ({e(ctx.get("size_h"))})</summary>\n')
+        h.append(f'<details><summary>Show {fc} authoritative file references ({esc(ctx.get("size_h"))})</summary>\n')
         h.append('<div class="table-wrap"><table class="files"><caption>Authoritative file references stay on CERN storage; this migration does not mirror them.</caption><thead><tr><th>File URI</th><th>Checksum</th><th>Size</th></tr></thead><tbody>\n')
         for f in ctx.get('files') or []:
-            h.append(f'<tr><td><code>{e(f.get("uri"))}</code></td><td><code>{e(f.get("checksum"))}</code></td><td>{e(f.get("size_h"))}</td></tr>\n')
+            h.append(f'<tr><td><code>{esc(f.get("uri"))}</code></td><td><code>{esc(f.get("checksum"))}</code></td><td>{esc(f.get("size_h"))}</td></tr>\n')
         h.append('</tbody></table></div></details>\n')
     h.append('</section>\n')
     return ''.join(h)
 
+_MD_INSTANCE = None
+
+
 def make_doc(meta, md_text, slug_, source_path):
+    global _MD_INSTANCE
     try:
         import markdown
     except Exception as exc:
         raise SystemExit('Python-Markdown required') from exc
-    md = markdown.Markdown(extensions=MD_EXT, extension_configs=MD_CONF)
-    body = md.convert(md_text)
+    if _MD_INSTANCE is None:
+        _MD_INSTANCE = markdown.Markdown(extensions=MD_EXT, extension_configs=MD_CONF)
+    else:
+        _MD_INSTANCE.reset()
+    body = _MD_INSTANCE.convert(md_text)
     body = re.sub(r'href=/"(/[^"]+)"', r'href="\1"', body)
     body = re.sub(r'href="(/[^"<>\s]+)>', r'href="\1">', body)
     body = local_urls(body)
@@ -525,9 +532,15 @@ def maintain_render_job(job):
     return rid, changed, _record_meta(ctx), ctx_record_deps(ctx), search_entry(route, ctx), mini
 
 
-def convert_docs(docs_dir: Path, cached_routes=None, sources_out=None):
+def _doc_job(args):
+    meta, md_text, slug_, rel = args
+    return make_doc(meta, md_text, slug_, rel)
+
+
+def convert_docs(docs_dir: Path, cached_routes=None, sources_out=None, parallel=False):
     cached_routes = cached_routes or {}
-    out = []
+    tasks = []
+    entries = []
     for jp in sorted(docs_dir.glob('*/*.json')):
         try:
             metas = json.loads(jp.read_text(encoding='utf-8'))
@@ -551,9 +564,24 @@ def convert_docs(docs_dir: Path, cached_routes=None, sources_out=None):
             if cached and cached.get('doc_hash') == doc_hash and cached.get('body'):
                 rec = dict(cached)
                 rec['source_path'] = rel
-                out.append(rec)
+                entries.append(('done', rec))
                 continue
-            out.append(make_doc(meta, md_text, slug_, rel))
+            idx = len(tasks)
+            tasks.append((meta, md_text, slug_, rel))
+            entries.append(('task', idx))
+    results = None
+    if parallel and len(tasks) > 8:
+        workers = int(os.environ.get('NIFT_CERN_WORKERS', str(min(4, os.cpu_count() or 1))))
+        if workers > 1:
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+            with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context('fork')) as ex:
+                results = list(ex.map(_doc_job, tasks, chunksize=4))
+    if results is None:
+        results = [_doc_job(t) for t in tasks]
+    out = []
+    for kind, val in entries:
+        out.append(val if kind == 'done' else results[val])
     dedup = {}
     for d in out:
         dedup[d['slug']] = d
@@ -639,6 +667,7 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
         use_parallel = force and len(records) > 400 and workers > 1
         _t_work = time.perf_counter()
         if use_parallel:
+            (GEN / 'routes' / 'record').mkdir(parents=True, exist_ok=True)
             _RECORD_WORK.clear()
             _RECORD_WORK.update({'records': rec_by_id, 'gen': GEN, 'force': force, 'prev_hash': prev_hash, 'direct': True})
             rids = [str(r.get('recid')) for r in records]
@@ -704,13 +733,14 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
             rec_deps_map.pop(rid, None)
             meta_map.pop(rid, None)
             changed_routes.append(f'record/{rid}/index')
-        # remove stale record route files if any
-        for rf in list((GEN / 'routes' / 'record').glob('*/index.json')):
-            rid = rf.parent.name
-            if rid not in current_ids:
-                rf.unlink(); out = PUBLIC / 'record' / rid / 'index.html'
-                if out.exists(): out.unlink()
-                rec_deps_map.pop(rid, None); meta_map.pop(rid, None)
+        # remove stale record route files if any (clean force with no prior state cannot have stale routes)
+        if not (force and not prev_hash):
+            for rf in list((GEN / 'routes' / 'record').glob('*/index.json')):
+                rid = rf.parent.name
+                if rid not in current_ids:
+                    rf.unlink(); out = PUBLIC / 'record' / rid / 'index.html'
+                    if out.exists(): out.unlink()
+                    rec_deps_map.pop(rid, None); meta_map.pop(rid, None)
         # persist minimal metadata and dependency state
         meta_sorted = {k: meta_map[k] for k in sorted(meta_map, key=lambda x: (len(x), x))}
         write_json_if_changed(meta_path, meta_sorted, compact=True)
@@ -751,7 +781,7 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                 except Exception:
                     pass
             doc_sources = {}
-            docs = convert_docs(Path(docs_dir), cached_routes, sources_out=doc_sources)
+            docs = convert_docs(Path(docs_dir), cached_routes, sources_out=doc_sources, parallel=force and not cached_routes)
             write_json_if_changed(GEN / 'doc-sources.json', doc_sources, compact=True)
         else:
             # reuse cached docs route contexts for search/index stages
@@ -826,9 +856,11 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
             for r in rec_summaries:
                 titles[str(r['recid'])] = r.get('title', '')
         prev = manifest.setdefault('filters', {})
+        needed_rids = {rid for f in filt for rid in f['ids']}
+        li_by_rid = {rid: f'<li><a href="/record/{attr(rid)}/">{esc(titles.get(rid, rid))}</a> <span class="rid">#{esc(rid)}</span></li>' for rid in needed_rids}
         for f in filt:
-            # build descending list html of records
-            items = ''.join(f'<li><a href="/record/{attr(rid)}/">{esc(titles.get(rid, rid))}</a> <span class="rid">#{esc(rid)}</span></li>' for rid in f['ids'])
+            # build descending list html of records from shared per-record fragments
+            items = ''.join(li_by_rid[rid] for rid in f['ids'])
             ctx = {'kind': 'filter', 'facet': f['facet'], 'key': f['key'], 'title': f['title'], 'count': f['count'],
                    'name': f['name'], 'url': f['url'], 'canonical': f'https://opendata.cern.ch/search?{f["facet"]}={f["key"]}',
                    'description': f'{f["count"]} CERN Open Data records for {f["facet"]} {f["key"]}',
@@ -1095,6 +1127,8 @@ if __name__ == '__main__':
     prep_s = round(time.perf_counter() - t0, 3)
     if a.prepare_only:
         print(json.dumps({'ok': True, 'prep': res, 'prep_seconds': prep_s}, separators=(',', ':')))
+        sys.stdout.flush()
+        os._exit(0)
     else:
         import subprocess
         t1 = time.perf_counter()

@@ -32,7 +32,9 @@ def read_json(path, default=None):
 def write_text_if_changed(path, text):
     p = Path(path); p.parent.mkdir(parents=True, exist_ok=True)
     data = text.encode('utf-8')
-    if p.exists() and p.read_bytes() == data:
+    if not p.exists():
+        p.write_bytes(data); return True
+    if p.read_bytes() == data:
         return False
     tmp = p.with_name(p.name + f'.tmp.{os.getpid()}')
     tmp.write_bytes(data); os.replace(tmp, p)
@@ -42,7 +44,9 @@ def write_json_if_changed(path, obj, compact=False, indent=1):
     if _orjson is not None:
         data = _orjson.dumps(obj)
         p = Path(path); p.parent.mkdir(parents=True, exist_ok=True)
-        if p.exists() and p.read_bytes() == data:
+        if not p.exists():
+            p.write_bytes(data); return True
+        if p.read_bytes() == data:
             return False
         tmp = p.with_name(p.name + f'.tmp.{os.getpid()}')
         tmp.write_bytes(data); os.replace(tmp, p)
@@ -56,10 +60,28 @@ def write_json_if_changed(path, obj, compact=False, indent=1):
 def write_json_direct(path, obj):
     p = Path(path)
     data = _orjson.dumps(obj) if _orjson is not None else json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + f'.tmp.{os.getpid()}')
-    tmp.write_bytes(data)
-    os.replace(tmp, p)
+    parent = p.parent
+    try:
+        os.mkdir(parent)
+    except FileExistsError:
+        pass
+    except OSError:
+        parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    except FileExistsError:
+        if p.read_bytes() == data:
+            return False
+        tmp = p.with_name(p.name + f'.tmp.{os.getpid()}')
+        tmp.write_bytes(data); os.replace(tmp, p)
+        return True
+    try:
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+    finally:
+        os.close(fd)
     return True
 
 def dumps_json_bytes(obj):
@@ -69,7 +91,9 @@ def dumps_json_bytes(obj):
 
 def write_bytes_if_changed(path, data):
     p = Path(path); p.parent.mkdir(parents=True, exist_ok=True)
-    if p.exists() and p.read_bytes() == data:
+    if not p.exists():
+        p.write_bytes(data); return True
+    if p.read_bytes() == data:
         return False
     tmp = p.with_name(p.name + f'.tmp.{os.getpid()}')
     tmp.write_bytes(data); os.replace(tmp, p)

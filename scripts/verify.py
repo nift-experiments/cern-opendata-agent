@@ -102,6 +102,25 @@ def md_headings(body: str):
 _VP_SITE = None
 _VP_OUT = {}
 _VP_RECS = {}
+_VP_PATHS = set()
+_HREF_RE = re.compile(r'href="([^"]+)"')
+_H1_RE = re.compile(r'<h1[^>]*>(.*?)</h1>', re.S)
+_TAG_RE = re.compile(r'<[^>]+>')
+
+
+def _present(raw, value):
+    """Exact or HTML-escaped presence check without unescaping a whole page."""
+    s = str(value or '')
+    if not s:
+        return True
+    if s in raw:
+        return True
+    if any(c in s for c in '&<>"\''):
+        if html.escape(s, quote=False) in raw:
+            return True
+        if html.escape(s, quote=True) in raw:
+            return True
+    return False
 
 
 def _verify_record_chunk(rids):
@@ -113,79 +132,84 @@ def _verify_record_chunk(rids):
             continue
         checked_records += 1
         raw = p.read_text(encoding='utf-8', errors='replace')
-        text = html.unescape(raw)
+        text = None
+        def get_text():
+            nonlocal text
+            if text is None:
+                text = html.unescape(raw)
+            return text
+        def need(value):
+            if _present(raw, value):
+                return True
+            return str(value) in get_text()
         title = str(r.get('title', ''))
-        if title and norm(title) not in norm(text):
+        if title and not need(title):
             issues.append({'type': 'missing_record_title', 'recid': rid})
-        mh1 = re.search(r'<h1[^>]*>(.*?)</h1>', raw, flags=re.S)
-        if title and (not mh1 or alnum(html.unescape(re.sub(r'<[^>]+>', '', mh1.group(1)))) != alnum(title)):
+        mh1 = _H1_RE.search(raw)
+        if title and (not mh1 or alnum(html.unescape(_TAG_RE.sub('', mh1.group(1)))) != alnum(title)):
             issues.append({'type': 'missing_record_title_heading', 'recid': rid})
-        if f'opendata.cern.ch/record/{rid}' not in text:
+        if f'opendata.cern.ch/record/{rid}' not in raw:
             issues.append({'type': 'missing_canonical_provenance', 'recid': rid})
         doi = str(r.get('doi') or '')
         if doi:
             doi_checked += 1
-            if doi not in text:
+            if not need(doi):
                 issues.append({'type': 'missing_doi', 'recid': rid, 'doi': doi})
         lic = r.get('license') or {}
         lv = lic.get('attribution') if isinstance(lic, dict) else lic
         if lv:
             license_checked += 1
-            if str(lv) not in text:
+            if not need(lv):
                 issues.append({'type': 'missing_license', 'recid': rid, 'license': lv})
         typ = r.get('type') or {}
-        if isinstance(typ, dict) and typ.get('primary') and str(typ['primary']) not in text:
+        if isinstance(typ, dict) and typ.get('primary') and not need(typ['primary']):
             issues.append({'type': 'missing_type', 'recid': rid})
         for e in r.get('experiment') or []:
-            if str(e) not in text:
+            if not need(e):
                 issues.append({'type': 'missing_experiment', 'recid': rid, 'experiment': e}); break
         for c in r.get('collections') or []:
-            if str(c) not in text:
+            if not need(c):
                 issues.append({'type': 'missing_collection', 'recid': rid, 'collection': c}); break
         for f in r.get('files') or []:
             uri = str(f.get('uri', ''))
-            if uri and uri not in text:
+            if uri and not need(uri):
                 issues.append({'type': 'missing_file_reference', 'recid': rid, 'uri': uri[:120]})
                 break
             chk = str(f.get('checksum', ''))
-            if chk and chk not in text:
+            if chk and not need(chk):
                 issues.append({'type': 'missing_file_checksum', 'recid': rid, 'checksum': chk})
                 break
             file_refs_checked += 1
         files = r.get('files') or []
         if files and f'Files ({len(files)})' not in raw and f'Show {len(files)}' not in raw:
             issues.append({'type': 'missing_file_count', 'recid': rid})
-        # recorded file sizes (formatted) must appear for every referenced file
         for f in files:
             if f.get('size') is not None:
                 sh = fmt_size(f.get('size'))
-                if sh not in text:
+                if not need(sh):
                     issues.append({'type': 'missing_file_size', 'recid': rid, 'size': sh}); break
-        # publisher/citation provenance
-        if r.get('publisher') and str(r['publisher']) not in text:
+        if r.get('publisher') and not need(r['publisher']):
             issues.append({'type': 'missing_publisher', 'recid': rid})
-        # related-record metadata
         rels = r.get('relations') or []
         if isinstance(rels, list):
             for rel in rels:
-                if isinstance(rel, dict) and rel.get('title') and str(rel['title']) not in text:
+                if isinstance(rel, dict) and rel.get('title') and not need(rel['title']):
                     issues.append({'type': 'missing_relation_metadata', 'recid': rid}); break
         uw = r.get('use_with') or {}
         if isinstance(uw, dict):
             for link in uw.get('links') or []:
                 if isinstance(link, dict) and link.get('recid'):
-                    if f'Record {link["recid"]}' not in text:
+                    if not need(f'Record {link["recid"]}'):
                         issues.append({'type': 'missing_use_with_relation', 'recid': rid}); break
-        # internal links
-        for href in re.findall(r'href="([^"]+)"', raw):
+        for href in _HREF_RE.findall(raw):
             if not href.startswith('/'):
                 continue
-            path = urllib.parse.urlparse(html.unescape(href)).path
+            href2 = html.unescape(href) if '&' in href else href
+            path = href2.split('#', 1)[0].split('?', 1)[0]
             if not path:
                 continue
             if path.endswith('/') or path.endswith('.html'):
-                ok = path in _VP_OUT or (_VP_SITE / path.lstrip('/')).exists()
-                if not ok:
+                if path not in _VP_OUT and path not in _VP_PATHS:
                     issues.append({'type': 'broken_internal_link', 'route': f'/record/{rid}/', 'href': href})
                     break
     return issues, checked_records, file_refs_checked, doi_checked, license_checked
@@ -196,15 +220,22 @@ def verify(site: Path, records_path: Path, docs_dir: Path):
     issues = []
     recs, docs = load_source(records_path, docs_dir)
     out_files = {}
-    for p in site.rglob('index.html'):
-        rel = p.relative_to(site).as_posix()
-        if rel == 'index.html':
-            u = '/'
-        elif rel.endswith('/index.html'):
-            u = '/' + rel[:-len('index.html')]
-        else:
-            u = '/' + rel
-        out_files[u] = p
+    all_paths = set()
+    for root, dirs, files in os.walk(site):
+        relroot = Path(root).relative_to(site).as_posix()
+        if relroot != '.':
+            all_paths.add('/' + relroot.strip('/') + '/')
+        for fn in files:
+            rel = (Path(root) / fn).relative_to(site).as_posix()
+            all_paths.add('/' + rel)
+            if fn == 'index.html':
+                if rel == 'index.html':
+                    u = '/'
+                elif rel.endswith('/index.html'):
+                    u = '/' + rel[:-len('index.html')]
+                else:
+                    u = '/' + rel
+                out_files[u] = Path(root) / fn
     # expected route set
     expected = {'/', '/records/', '/docs/'}
     rec_by_id = {str(r.get('recid')): r for r in recs}
@@ -245,8 +276,8 @@ def verify(site: Path, records_path: Path, docs_dir: Path):
     if extra:
         issues.append({'type': 'extra_routes', 'count': len(extra), 'sample': extra[:30]})
     #--- exhaustive record checks ---
-    global _VP_SITE, _VP_OUT, _VP_RECS
-    _VP_SITE = site; _VP_OUT = out_files; _VP_RECS = rec_by_id
+    global _VP_SITE, _VP_OUT, _VP_RECS, _VP_PATHS
+    _VP_SITE = site; _VP_OUT = out_files; _VP_RECS = rec_by_id; _VP_PATHS = all_paths
     rids = list(rec_by_id)
     checked_records = 0; file_refs_checked = 0; doi_checked = 0; license_checked = 0
     workers = int(os.environ.get('NIFT_CERN_WORKERS', str(min(4, os.cpu_count() or 1))))
@@ -302,8 +333,9 @@ def verify(site: Path, records_path: Path, docs_dir: Path):
                 continue
             filter_pages_checked += 1
             raw = p.read_text(encoding='utf-8', errors='replace')
-            # all record ids linked
-            missing_ids = [rid for rid in ids if f'/record/{rid}/' not in raw]
+            # all record ids linked (single href extraction per page)
+            linked_ids = set(re.findall(r'href="/record/([^"/]+)/"', raw))
+            missing_ids = [rid for rid in ids if rid not in linked_ids]
             if missing_ids:
                 issues.append({'type': 'missing_filter_members', 'route': u, 'count': len(missing_ids), 'sample': missing_ids[:5]})
     for u in ('/', '/records/', '/docs/'):
