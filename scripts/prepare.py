@@ -6,19 +6,23 @@ docs, and emits Nift route contexts, filter pages, search index, sitemaps and
 agent indexes. Authoritative data files remain upstream and are never fetched.
 """
 from __future__ import annotations
-import argparse, gzip, hashlib, html, json, os, re, sys, time, multiprocessing
-from concurrent.futures import ProcessPoolExecutor
+import argparse, gzip, hashlib, html, json, os, re, sys, time
 from pathlib import Path
 from collections import Counter, defaultdict
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cernlib import (read_json, write_json_if_changed, write_text_if_changed,
                      write_bytes_if_changed, sha256_file, sha256_bytes, loads_json, dumps_json,
-                     load_manifest, save_manifest, esc, attr, strip_tags)
-try:
-    import markdown
-except Exception as exc:
-    raise SystemExit('Python-Markdown required') from exc
+                     load_manifest, save_manifest, esc, attr, strip_tags, record_key)
+STATE_DIGEST_FILES = ('generated/records-meta.json','generated/deps.json','generated/facets-state.json','generated/recids.json','generated/record-raw.jsonl.gz','generated/docs-meta.json','generated/doc-sources.json','public/search-index.json','public/search-exact.json','public/sitemap.xml','.nift/tracked.json')
+
+def state_digests():
+    out = {}
+    for rel in STATE_DIGEST_FILES:
+        fp = ROOT / rel
+        if fp.exists():
+            out[rel] = sha256_file(fp)
+    return out
 
 ROOT = Path(__file__).resolve().parents[1]
 MODE = (read_json(ROOT / 'mode.json', {}) or {}).get('mode', 'faithful')
@@ -28,6 +32,10 @@ KNOWN_DOCS = set()
 KNOWN_RECIDS = set()
 MD_EXT = ['extra', 'toc', 'sane_lists', 'admonition', 'pymdownx.superfences', 'pymdownx.highlight', 'pymdownx.arithmatex', 'attr_list']
 MD_CONF = {'toc': {'permalink': False}, 'pymdownx.highlight': {'use_pygments': True, 'guess_lang': False}, 'pymdownx.arithmatex': {'generic': True}}
+HTML_TAG_RE = re.compile(r'<[a-z][^>]*>', re.I)
+LINK_ATTR_RE = re.compile(r'\b(href|src)=([\'\"])([^\'\"]*)\2')
+DOCS_RE = re.compile(r'^/docs/([^/]+)')
+RECORD_RE = re.compile(r'^/record/([^/]+)')
 
 
 def fmt_size(n):
@@ -117,13 +125,13 @@ def rich_html(v, depth=0):
         return ''
     if isinstance(v, str):
         if v.startswith('/docs/'):
-            slug_m = re.match(r'^/docs/([^/]+)', v)
+            slug_m = DOCS_RE.match(v)
             if slug_m and KNOWN_DOCS and slug_m.group(1) not in KNOWN_DOCS:
                 return f'<a href="{attr("https://opendata.cern.ch" + v)}">{esc(v)}</a>'
             u = v if v.endswith('/') else v.rstrip('/') + '/'
             return f'<a href="{attr(u)}">{esc(v)}</a>'
         if v.startswith('/record/'):
-            rec_m = re.match(r'^/record/([^/]+)', v)
+            rec_m = RECORD_RE.match(v)
             if rec_m and KNOWN_RECIDS and rec_m.group(1) not in KNOWN_RECIDS:
                 return f'<a href="{attr("https://opendata.cern.ch" + v)}">{esc(v)}</a>'
             if v.count('/') <= 2:
@@ -133,7 +141,7 @@ def rich_html(v, depth=0):
         if v.startswith(('http://', 'https://')):
             return f'<a href="{attr(v)}">{esc(v)}</a>'
         # escape only if it does not already look like intentional HTML
-        if re.search(r'<[a-z][^>]*>', v, flags=re.I):
+        if '<' in v and HTML_TAG_RE.search(v):
             return local_urls(v)
         return esc(v)
     if isinstance(v, (int, float)):
@@ -179,14 +187,52 @@ def rich_html(v, depth=0):
     return esc(str(v))
 
 
-def make_record(rec):
+RECORD_SHELL_TOP = """<!doctype html>
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · CERN Open Data Portal</title>
+<meta name="description" content="{description}">
+<meta name="generator" content="Nift">
+<link rel="canonical" href="{canonical}">
+<link rel="stylesheet" href="/assets/site.css">
+<script>(function(){try{{var t=localStorage.getItem('cod-theme')||'light';document.documentElement.dataset.theme=t}}catch(e){{}}}})()</script>
+<script type="application/ld+json">{jsonld}</script>
+<script>window.MathJax={{tex:{{inlineMath:[['\\(','\\)']],displayMath:[['\\[','\\]']]}}}};</script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body class="record-page">
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="topbar"><a class="brand" href="/index.html"><strong>CERN Open Data</strong><span>Metadata Catalogue</span></a><nav class="top-links" aria-label="Site"><a href="/records/">Records</a><a href="/docs/">Documentation</a><a href="https://opendata.cern.ch/" rel="noreferrer">Upstream portal ↗</a></nav><div class="top-actions"><button class="icon-btn search-open" type="button" aria-haspopup="dialog" aria-controls="search-dialog">Search <kbd>/</kbd></button><button class="icon-btn theme-toggle" type="button" aria-label="Toggle colour theme">◐</button></div></header>
+<main id="main" class="main">
+<nav class="breadcrumbs" aria-label="Breadcrumb"><a href="/index.html">Home</a> / <a href="/records/">Records</a> / Record {recid_esc}</nav>
+{body_html}
+<footer class="doc-footer"><p>Source: <a href="https://opendata.cern.ch/record/{recid_attr}">opendata.cern.ch/record/{recid_esc}</a> · metadata from cernopendata/opendata.cern.ch · GPL-2.0 repository; individual datasets retain their stated licences and attribution. Unofficial Nift migration.</p></footer>
+</main>
+<dialog id="search-dialog" class="search-dialog" aria-labelledby="search-title"><div class="search-panel"><div class="search-head"><h2 id="search-title">Search CERN Open Data</h2><button class="icon-btn search-close" type="button" aria-label="Close search">×</button></div><input id="search-input" class="search-input" type="search" placeholder="Search records, DOIs, authors, docs..." autocomplete="off" aria-label="Search"><div id="search-results" class="search-results" role="listbox"></div><p id="search-status" class="search-status" aria-live="polite"></p></div></dialog>
+<script src="/assets/site.js" defer></script>
+<div hidden aria-hidden="true"></div>
+</body>
+</html>"""
+
+
+_RECORD_SHELL = RECORD_SHELL_TOP.replace('{{', '{').replace('}}', '}')
+_RECORD_PARTS = re.split(r'(\{title\}|\{description\}|\{canonical\}|\{jsonld\}|\{recid_esc\}|\{recid_attr\}|\{body_html\})', _RECORD_SHELL)
+def render_record_page(title, description, canonical, jsonld, recid, body_html):
+    vals = {'{title}': esc(title), '{description}': attr(description), '{canonical}': attr(canonical),
+            '{jsonld}': jsonld, '{recid_esc}': esc(recid), '{recid_attr}': attr(recid), '{body_html}': body_html}
+    return ''.join(vals.get(part, part) for part in _RECORD_PARTS)
+
+
+def make_record(rec, rec_key=None):
     rid = str(rec.get('recid'))
     title = str(rec.get('title', ''))
     abstract = rec.get('abstract') or {}
     adesc = abstract.get('description', '') if isinstance(abstract, dict) else str(abstract)
-    if adesc and not re.search(r'<[a-z][^>]*>', adesc, flags=re.I):
+    if adesc and not ('<' in adesc and HTML_TAG_RE.search(adesc)):
         adesc = '<p>' + esc(adesc) + '</p>'
     adesc = local_urls(adesc)
+    plain_desc = strip_tags(adesc)
     typ = rec.get('type') or {}
     if isinstance(typ, dict):
         tprimary = str(typ.get('primary', '')); tsecondary = [str(x) for x in (typ.get('secondary') or [])]
@@ -258,7 +304,7 @@ def make_record(rec):
     citation = '. '.join(x for x in citation_parts if x)
     jsonld_obj = {
         '@context': 'https://schema.org', '@type': 'Dataset' if tprimary == 'Dataset' else 'CreativeWork',
-        'name': title, 'description': strip_tags(adesc)[:500],
+        'name': title, 'description': plain_desc[:500],
         'identifier': rid, 'url': f'https://opendata.cern.ch/record/{rid}',
     }
     if rec.get('doi'):
@@ -279,7 +325,7 @@ def make_record(rec):
         'date_created_text': ', '.join(str(x) for x in (rec.get('date_created', []) if isinstance(rec.get('date_created'), list) else [rec.get('date_created')]) if x),
         'formats_text': ', '.join(str(x) for x in (dist.get('formats') or [])),
         'name': f'record/{rid}/index', 'url': f'/record/{rid}/', 'canonical': f'https://opendata.cern.ch/record/{rid}',
-        'description': strip_tags(adesc)[:300], 'abstract_html': adesc,
+        'description': plain_desc[:300], 'abstract_html': adesc,
         'type_primary': tprimary, 'type_secondary': tsecondary,
         'experiments': exps, 'collaboration': collab_name, 'collaboration_recid': collab_recid, 'collaboration_html': collab_link,
         'accelerator': str(rec.get('accelerator', '')), 'date_published': str(rec.get('date_published', '')),
@@ -298,13 +344,16 @@ def make_record(rec):
         'extras': extras, 'authors': authors, 'citation': citation,
         'jsonld': json.dumps(jsonld_obj, ensure_ascii=False).replace('</', '<\\/'),
         'source_url': f"https://github.com/cernopendata/opendata.cern.ch/blob/{META.get('commit','')}/data/records/",
-        'record_hash': sha256_bytes(json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()),
+        'record_hash': rec_key or record_key(rec),
     }
-    ctx['body_html'] = render_record_body(ctx)
+    body_html = render_record_body(ctx)
+    jsonld_text = ctx['jsonld']
+    ctx['html'] = render_record_page(title, plain_desc[:300], ctx['canonical'], jsonld_text, rid, body_html)
+    ctx['refs'] = sorted(html_record_deps(body_html))
     for k in ('title_additional', 'type_secondary_html', 'experiments_html', 'collections_html', 'categories_html',
               'keywords_html', 'date_created_text', 'formats_text', 'abstract_html', 'type_secondary',
               'collaboration_html', 'license_url', 'relation_blocks', 'extras', 'citation', 'files',
-              'files_checksums', 'number_events', 'number_files', 'date_created', 'formats'):
+              'files_checksums', 'number_events', 'number_files', 'date_created', 'formats', 'jsonld'):
         ctx.pop(k, None)
     return ctx
 
@@ -317,6 +366,8 @@ def html_record_deps(text: str):
 
 
 def ctx_record_deps(ctx):
+    if 'refs' in ctx:
+        return sorted(str(x) for x in (ctx.get('refs') or []) if str(x) != str(ctx.get('recid','')))
     if ctx.get('body_html'):
         refs = html_record_deps(ctx.get('body_html', ''))
     else:
@@ -413,6 +464,10 @@ def render_record_body(ctx):
     return ''.join(h)
 
 def make_doc(meta, md_text, slug_, source_path):
+    try:
+        import markdown
+    except Exception as exc:
+        raise SystemExit('Python-Markdown required') from exc
     md = markdown.Markdown(extensions=MD_EXT, extension_configs=MD_CONF)
     body = md.convert(md_text)
     body = re.sub(r'href=/"(/[^"]+)"', r'href="\1"', body)
@@ -446,11 +501,11 @@ def _record_meta(ctx):
 
 def _record_job(rid):
     rec = _RECORD_WORK['records'][rid]
-    key = sha256_bytes(json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode())
+    key = record_key(rec)
     rf = _RECORD_WORK['gen'] / 'routes' / 'record' / rid / 'index.json'
     if not _RECORD_WORK['force'] and _RECORD_WORK['prev_hash'].get(rid) == key and rf.exists():
         return (rid, key, None, None, False, None, True)
-    ctx = make_record(rec)
+    ctx = make_record(rec, key)
     changed = write_json_if_changed(rf, ctx, compact=True)
     return (rid, key, _record_meta(ctx), ctx_record_deps(ctx), changed,
             search_entry('record/%s/index' % rid, ctx), False)
@@ -458,7 +513,7 @@ def _record_job(rid):
 
 def maintain_render_job(job):
     rid, rec, route = job
-    ctx = make_record(rec)
+    ctx = make_record(rec, record_key(rec))
     rf = GEN / 'routes' / (route + '.json')
     changed = write_json_if_changed(rf, ctx, compact=True)
     mini = {'title': ctx.get('title', ''), 'type_primary': ctx.get('type_primary', ''),
@@ -579,10 +634,13 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
         search_records = {} if force else dict(read_json(GEN / 'search-records.json', {}) or {})
         workers = int(os.environ.get('NIFT_CERN_WORKERS', str(min(4, os.cpu_count() or 1))))
         use_parallel = force and len(records) > 400 and workers > 1
+        _t_work = time.perf_counter()
         if use_parallel:
             _RECORD_WORK.clear()
             _RECORD_WORK.update({'records': rec_by_id, 'gen': GEN, 'force': force, 'prev_hash': prev_hash})
             rids = [str(r.get('recid')) for r in records]
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
             ctxmp = multiprocessing.get_context('fork')
             with ProcessPoolExecutor(max_workers=workers, mp_context=ctxmp) as ex:
                 for rid, key, meta, d, changed, ent, skipped in ex.map(_record_job, rids, chunksize=128):
@@ -607,7 +665,7 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
         else:
             for rec in records:
                 rid = str(rec.get('recid'))
-                key = sha256_bytes(json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode())
+                key = record_key(rec)
                 new_hash[rid] = key
                 rf = GEN / 'routes' / 'record' / rid / 'index.json'
                 if not force and prev_hash.get(rid) == key and rf.exists():
@@ -621,7 +679,7 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                         except Exception: pass
                     if rec_deps_map.get(rid): raw_for_deps[rid] = rec
                     continue
-                ctx = make_record(rec)
+                ctx = make_record(rec, key)
                 if write_json_if_changed(rf, ctx, compact=True):
                     changed_routes.append(ctx['name'])
                 rendered += 1
@@ -631,6 +689,8 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                 search_records[f'record/{rid}/index'] = search_entry(f'record/{rid}/index', ctx)
                 if d:
                     raw_for_deps[rid] = rec
+        _t_work_done = time.perf_counter()
+        result['record_work_seconds'] = round(_t_work_done - _t_work, 3)
         current_ids = {str(r.get('recid')) for r in records}
         deleted_ids = [rid for rid in prev_hash if rid not in current_ids]
         for rid in deleted_ids:
@@ -651,26 +711,30 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
         # persist minimal metadata and dependency state
         meta_sorted = {k: meta_map[k] for k in sorted(meta_map, key=lambda x: (len(x), x))}
         write_json_if_changed(meta_path, meta_sorted, compact=True)
-        deps_doc = {k: v for k, v in (read_json(deps_path, {}) or {}).items() if k != 'records'}
-        deps_doc['records'] = {k: rec_deps_map[k] for k in sorted(rec_deps_map)}
+        if force:
+            deps_doc = {'records': {k: rec_deps_map[k] for k in sorted(rec_deps_map)}}
+        else:
+            deps_doc = {k: v for k, v in (read_json(deps_path, {}) or {}).items() if k != 'records'}
+            deps_doc['records'] = {k: rec_deps_map[k] for k in sorted(rec_deps_map)}
         write_json_if_changed(deps_path, deps_doc, compact=True)
         raw_path = GEN / 'record-raw.jsonl.gz'
         if force:
             # deterministic store of raw source only for records whose page can depend on known-record membership
             chunks = []
             for rid in sorted(raw_for_deps):
-                chunks.append((rid + '\t' + json.dumps(raw_for_deps[rid], ensure_ascii=False, separators=(',', ':')) + '\n').encode())
+                chunks.append((rid + '\t' + dumps_json(raw_for_deps[rid]) + '\n').encode())
             import io
-            raw_bytes = gzip.compress(b''.join(chunks), compresslevel=3, mtime=0)
+            raw_bytes = gzip.compress(b''.join(chunks), compresslevel=1, mtime=0)
             write_bytes_if_changed(raw_path, raw_bytes)
         elif raw_for_deps:
             import io
-            payload = b''.join((rid + '\t' + json.dumps(rec, ensure_ascii=False, separators=(',', ':')) + '\n').encode() for rid, rec in raw_for_deps.items())
+            payload = b''.join((rid + '\t' + dumps_json(rec) + '\n').encode() for rid, rec in raw_for_deps.items())
             with open(raw_path, 'ab') as fh:
-                fh.write(gzip.compress(payload, compresslevel=3, mtime=0))
+                fh.write(gzip.compress(payload, compresslevel=1, mtime=0))
         prev['hash'] = new_hash; prev['count'] = len(new_hash); prev['deleted'] = deleted_ids
         result['records'] = {'records': len(records), 'rendered': rendered, 'deleted': len(deleted_ids),
-                             'changed_routes': len(changed_routes), 'seconds': round(time.perf_counter() - t0, 3)}
+                             'changed_routes': len(changed_routes), 'seconds': round(time.perf_counter() - t0, 3),
+                             'work_seconds': result.get('record_work_seconds')}
     if 'records' in steps and records_cached:
         result['records'] = {'records': len(KNOWN_RECIDS), 'cached': True, 'rendered': 0, 'seconds': 0.0}
     # docs
@@ -860,7 +924,15 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                 if search_records:
                     for (route, ent) in search_records.items():
                         if ent: entries[ent['u']] = ent
-                for rf in sorted((GEN / 'routes').rglob('*.json')):
+                if search_records:
+                    route_files = [GEN / 'routes' / 'index.json']
+                    for sub in ('docs', 'records'):
+                        d = GEN / 'routes' / sub
+                        if d.exists():
+                            route_files.extend(sorted(d.rglob('*.json')))
+                else:
+                    route_files = sorted((GEN / 'routes').rglob('*.json'))
+                for rf in route_files:
                     route = rf.relative_to(GEN / 'routes').with_suffix('').as_posix()
                     if route.startswith('record/') and search_records:
                         continue
@@ -884,14 +956,19 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                         continue
                     ent = search_entry(route, r)
                     if ent: entries[ent['u']] = ent
+            _ts = time.perf_counter()
             docs_out = sorted(entries.values(), key=lambda e: e['u'])
-            write_text_if_changed(pub_search, dumps_json({'version': 1, 'docs': docs_out}))
+            _tsort = time.perf_counter()
+            payload = dumps_json({'version': 1, 'docs': docs_out})
+            _tser = time.perf_counter()
+            write_text_if_changed(pub_search, payload)
+            _twrite = time.perf_counter()
             mm = locals().get('meta_map') or {}
             if force and mm:
                 rec_map = {rid: f'/record/{rid}/' for rid in sorted(mm)}
                 doi_map = {str(mm[rid].get('doi', '')).lower(): f'/record/{rid}/' for rid in sorted(mm) if mm[rid].get('doi')}
                 write_json_if_changed(PUBLIC / 'search-exact.json', {'records': rec_map, 'dois': doi_map}, compact=True)
-            result['search'] = {'docs': len(docs_out), 'parsed': len(changed_routes) if not force else len(docs_out), 'seconds': round(time.perf_counter() - t0, 3)}
+            result['search'] = {'docs': len(docs_out), 'parsed': len(changed_routes) if not force else len(docs_out), 'seconds': round(time.perf_counter() - t0, 3), 'sort_seconds': round(_tsort-_ts,3), 'serialize_seconds': round(_tser-_tsort,3), 'write_seconds': round(_twrite-_tser,3)}
     # track
     docs_slugs_now = sorted(d.get('slug') for d in docs)
     docs_set_changed = docs_slugs_now != sorted(manifest.get('docs_slugs', []))
@@ -967,6 +1044,7 @@ def prepare(records_path: Path, docs_dir: Path | None, stage='all', force=False)
                     write_json_if_changed(PUBLIC / 'data' / 'records-index.json', ridx, compact=True)
             result['extras'] = {'sitemap_urls': len(urls), 'seconds': round(time.perf_counter() - t0, 3)}
         manifest['docs_extras_sig'] = docs_sig
+    manifest['state_digests'] = state_digests()
     save_manifest(ROOT, manifest)
     result['total_seconds'] = round(time.perf_counter() - t_all, 3)
     return result
@@ -1008,7 +1086,7 @@ if __name__ == '__main__':
     ap.add_argument('--force', action='store_true')
     ap.add_argument('--prepare-only', action='store_true')
     ap.add_argument('--all', action='store_true')
-    ap.add_argument('--nift', default='/home/nick/.local/bin/nift')
+    ap.add_argument('--nift', default=os.environ.get('NIFT_BIN') or '/home/nick/.local/bin/nift')
     a = ap.parse_args()
     t0 = time.perf_counter()
     res = prepare(Path(a.records), Path(a.docs_dir) if a.docs_dir else None, a.stage, a.force)

@@ -6,15 +6,15 @@ IO, parallel record rendering and full page rebuilds for large filter changes
 keep incremental output identical to clean reconstruction.
 """
 from __future__ import annotations
-import argparse, gzip, hashlib, json, os, re, shutil, subprocess, sys, time, multiprocessing
+import argparse, gzip, hashlib, json, os, re, shutil, subprocess, sys, time
 from collections import defaultdict
 from pathlib import Path
-from concurrent.futures import ProcessPoolExecutor
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prepare as P
-from cernlib import read_json, write_json_if_changed, write_text_if_changed, esc, attr, loads_json, dumps_json
+from cernlib import read_json, write_json_if_changed, write_text_if_changed, esc, attr, loads_json, dumps_json, record_key, sha256_file
+from prepare import STATE_DIGEST_FILES
 ROOT = Path(__file__).resolve().parents[1]
-GEN = ROOT / 'generated'; PUBLIC = ROOT / 'public'; NIFT = '/home/nick/.local/bin/nift'
+GEN = ROOT / 'generated'; PUBLIC = ROOT / 'public'; NIFT = os.environ.get('NIFT_BIN') or shutil.which('nift') or '/home/nick/.local/bin/nift'
 FACETS = ('type', 'experiment', 'collection', 'category', 'license')
 
 
@@ -42,13 +42,16 @@ def filter_ctx(facet, key, ids, meta):
 
 def load_raw_for(path, needed):
     if not needed: return {}
-    out = {}
+    out = {}; latest = {}
     with gzip.open(path, 'rt', encoding='utf-8') as fh:
         for line in fh:
             i = line.find('\t')
             if i < 0: continue
             rid = line[:i]
-            if rid in needed: out[rid] = loads_json(line[i + 1:])
+            if rid not in needed: continue
+            latest[rid] = loads_json(line[i + 1:])
+    for rid, val in latest.items():
+        if val is not None: out[rid] = val
     return out
 
 
@@ -68,6 +71,8 @@ def route_url(route):
 def render_jobs(jobs, workers):
     if not jobs: return []
     if workers > 1 and len(jobs) > 8:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
         ctxmp = multiprocessing.get_context('fork')
         with ProcessPoolExecutor(max_workers=workers, mp_context=ctxmp) as ex:
             return list(ex.map(P.maintain_render_job, jobs, chunksize=max(1, min(256, len(jobs) // (workers * 4) or 1))))
@@ -79,6 +84,19 @@ def maintain(changes_path: Path, build=True):
     raw_changes = loads_json(Path(changes_path).read_bytes())
     changes = raw_changes.get('changes', []) if isinstance(raw_changes, dict) else raw_changes
     manifest = P.load_manifest(ROOT)
+    # Strict integrity gate before any mutation: missing/corrupt state must fail clearly.
+    digests = manifest.get('state_digests') if isinstance(manifest, dict) else None
+    if not isinstance(digests, dict) or not digests:
+        raise RuntimeError('state integrity manifest missing; run a full clean prepare to recover')
+    required = {'generated/records-meta.json','generated/deps.json','generated/facets-state.json','generated/recids.json','generated/record-raw.jsonl.gz','generated/docs-meta.json','generated/doc-sources.json','public/search-index.json','public/search-exact.json','public/sitemap.xml','.nift/tracked.json'}
+    for rel in sorted(required):
+        fp = ROOT / rel
+        if not fp.exists():
+            raise RuntimeError(f'required state artifact missing: {rel}; run a full clean prepare to recover')
+        if rel not in digests:
+            raise RuntimeError(f'state digest missing for {rel}; run a full clean prepare to recover')
+        if sha256_file(fp) != digests[rel]:
+            raise RuntimeError(f'corrupt or stale state artifact detected: {rel}; run a full clean prepare to recover')
     if not P.KNOWN_RECIDS and (GEN / 'recids.json').exists():
         P.KNOWN_RECIDS = set(read_json(GEN / 'recids.json', []) or [])
     known_before = set(P.KNOWN_RECIDS); known = set(known_before)
@@ -92,6 +110,7 @@ def maintain(changes_path: Path, build=True):
     workers = int(os.environ.get('NIFT_CERN_WORKERS', str(min(4, os.cpu_count() or 1))))
     touched_ids = {str(ch.get('recid')) for ch in changes}
     old_titles = {rid: meta[rid].get('title', '') for rid in touched_ids if rid in meta}
+    old_dois = {rid: str(meta[rid].get('doi', '')) for rid in touched_ids if rid in meta}
     old_facets = {rid: set() for rid in touched_ids}
     for f, keys in facets_state.items():
         for k, ids in keys.items():
@@ -116,6 +135,9 @@ def maintain(changes_path: Path, build=True):
             if rf.exists(): rf.unlink()
             outp = PUBLIC / 'record' / rid / 'index.html'
             if outp.exists(): outp.unlink()
+            for d in (rf.parent, outp.parent):
+                try: d.rmdir()
+                except OSError: pass
             stale = ROOT / '.nift' / 'generated' / 'routes' / 'record' / rid
             if stale.exists(): shutil.rmtree(stale)
             rec_deps.pop(rid, None); meta.pop(rid, None)
@@ -132,11 +154,13 @@ def maintain(changes_path: Path, build=True):
     for rid, rec in touched.items():
         if rec is not None and rec_deps.get(rid):
             raw_lines.append(rid + '\t' + dumps_json(rec))
+        else:
+            raw_lines.append(rid + '\t' + 'null')
     raw_path = GEN / 'record-raw.jsonl.gz'
     if raw_lines:
         raw_path.parent.mkdir(parents=True, exist_ok=True)
         with open(raw_path, 'ab') as fh:
-            fh.write(gzip.compress(('\n'.join(raw_lines) + '\n').encode(), compresslevel=3, mtime=0))
+            fh.write(gzip.compress(('\n'.join(raw_lines) + '\n').encode(), compresslevel=1, mtime=0))
     write_json_if_changed(GEN / 'recids.json', sorted(known), compact=True)
     # Reverse dependency closure from pre-batch graph
     reverse_rec = defaultdict(set); reverse_doc = defaultdict(set)
@@ -174,12 +198,15 @@ def maintain(changes_path: Path, build=True):
     write_json_if_changed(GEN / 'deps.json', {'records': {k: rec_deps[k] for k in sorted(rec_deps)},
                                                'docs': {k: doc_deps[k] for k in sorted(doc_deps)}}, compact=True)
     # Facet updates (incremental HTML patching for small changes, full rebuild for large)
+    facet_membership_changed = bool(membership_changed)
     facet_ops = {}
     def fop(f, k): return facet_ops.setdefault((f, k), {'add': [], 'remove': [], 'rename': []})
     for rid in touched_ids:
         oldf = old_facets.get(rid, set())
         mini = mini_map.get(rid)
         newf = facet_values_mini(mini) if mini else set()
+        if oldf != newf:
+            facet_membership_changed = True
         for f, k in oldf - newf: fop(f, k)['remove'].append(rid)
         for f, k in newf - oldf: fop(f, k)['add'].append((rid, (mini or {}).get('title', rid)))
         if mini and old_titles.get(rid, '') != mini.get('title', ''):
@@ -201,6 +228,9 @@ def maintain(changes_path: Path, build=True):
                     fmap.pop(k, None); rf.unlink()
                     outp = PUBLIC / 'records' / f / k / 'index.html'
                     if outp.exists(): outp.unlink()
+                    for d in (rf.parent, outp.parent):
+                        try: d.rmdir()
+                        except OSError: pass
                     stale = ROOT / '.nift' / 'generated' / 'routes' / 'records' / f / k
                     if stale.exists(): shutil.rmtree(stale)
                     changed_routes.append(route); continue
@@ -236,6 +266,9 @@ def maintain(changes_path: Path, build=True):
                 fmap.pop(k, None); rf.unlink()
                 outp = PUBLIC / 'records' / f / k / 'index.html'
                 if outp.exists(): outp.unlink()
+                for d in (rf.parent, outp.parent):
+                    try: d.rmdir()
+                    except OSError: pass
                 stale = ROOT / '.nift' / 'generated' / 'routes' / 'records' / f / k
                 if stale.exists(): shutil.rmtree(stale)
                 changed_routes.append(route); continue
@@ -252,7 +285,16 @@ def maintain(changes_path: Path, build=True):
             if write_json_if_changed(rf, newctx, compact=True):
                 changed_routes.append(route); route_ctx[route] = newctx
     facets_canon = {f: {k: facets_state.get(f, {})[k] for k in sorted(facets_state.get(f, {}))} for f in FACETS if f in facets_state}
-    write_json_if_changed(GEN / 'facets-state.json', facets_canon, compact=True)
+    if facet_membership_changed:
+        write_json_if_changed(GEN / 'facets-state.json', facets_canon, compact=True)
+    mfilters = manifest.setdefault('filters', {})
+    for f, k in facet_ops:
+        route = f'records/{f}/{k}/index'
+        ids = facets_canon.get(f, {}).get(k)
+        if ids is None:
+            mfilters.pop(route, None)
+        else:
+            mfilters[route] = P.sha256_bytes((json.dumps(ids) + f'{f.title()}: {k}').encode())
     # Global indexes
     links = {}
     for facet in FACETS:
@@ -297,9 +339,11 @@ def maintain(changes_path: Path, build=True):
         if ent: by_u[ent['u']] = ent
     docs_out = sorted(by_u.values(), key=lambda e: e['u'])
     write_text_if_changed(pub_search, dumps_json({'version': 1, 'docs': docs_out}))
-    rec_map = {rid: f'/record/{rid}/' for rid in sorted(meta)}
-    doi_map = {str(meta[rid].get('doi', '')).lower(): f'/record/{rid}/' for rid in sorted(meta) if meta[rid].get('doi')}
-    write_json_if_changed(PUBLIC / 'search-exact.json', {'records': rec_map, 'dois': doi_map}, compact=True)
+    doi_changed = any(old_dois.get(rid, '') != str(meta.get(rid, {}).get('doi', '')) for rid in touched_ids)
+    if membership_changed or doi_changed or not (PUBLIC / 'search-exact.json').exists():
+        rec_map = {rid: f'/record/{rid}/' for rid in sorted(meta)}
+        doi_map = {str(meta[rid].get('doi', '')).lower(): f'/record/{rid}/' for rid in sorted(meta) if meta[rid].get('doi')}
+        write_json_if_changed(PUBLIC / 'search-exact.json', {'records': rec_map, 'dois': doi_map}, compact=True)
     # Tracked registry
     tracked_entries = {}
     for rid, m in meta.items():
@@ -315,20 +359,23 @@ def maintain(changes_path: Path, build=True):
             try: title = loads_json(rf.read_bytes()).get('title', route)
             except Exception: pass
         tracked_entries[route] = {'name': route, 'title': title, 'template': tpl}
-    tracked = [tracked_entries[k] for k in sorted(tracked_entries)]
-    write_json_if_changed(ROOT / '.nift' / 'tracked.json', {'tracked': tracked})
-    # Sitemap
-    route_set = {'index', 'docs/index', 'records/index'}
-    route_set.update(f'record/{rid}/index' for rid in meta)
-    route_set.update(f'docs/{d["slug"]}/index' for d in docs_meta)
-    route_set.update(f'records/{f}/{k}/index' for f in FACETS for k in facets_canon.get(f, {}))
-    urls = []
-    for r in sorted(route_set):
-        if r == 'index': url = '/'
-        elif r.endswith('/index'): url = '/' + r[:-len('index')]
-        else: url = '/' + r + '.html'
-        urls.append(f'<url><loc>https://opendata.cern.ch{attr(url)}</loc></url>')
-    write_text_if_changed(PUBLIC / 'sitemap.xml', '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + ''.join(urls) + '</urlset>\n')
+    titles_changed = doc_title_changed = any(old_titles.get(rid, '') != str(meta.get(rid, {}).get('title', '')) for rid in touched_ids)
+    if membership_changed or titles_changed or facet_membership_changed or not (ROOT / '.nift' / 'tracked.json').exists():
+        tracked = [tracked_entries[k] for k in sorted(tracked_entries)]
+        write_json_if_changed(ROOT / '.nift' / 'tracked.json', {'tracked': tracked})
+    # Sitemap (membership changes only)
+    if membership_changed or facet_membership_changed or not (PUBLIC / 'sitemap.xml').exists():
+        route_set = {'index', 'docs/index', 'records/index'}
+        route_set.update(f'record/{rid}/index' for rid in meta)
+        route_set.update(f'docs/{d["slug"]}/index' for d in docs_meta)
+        route_set.update(f'records/{f}/{k}/index' for f in FACETS for k in facets_canon.get(f, {}))
+        urls = []
+        for r in sorted(route_set):
+            if r == 'index': url = '/'
+            elif r.endswith('/index'): url = '/' + r[:-len('index')]
+            else: url = '/' + r + '.html'
+            urls.append(f'<url><loc>https://opendata.cern.ch{attr(url)}</loc></url>')
+        write_text_if_changed(PUBLIC / 'sitemap.xml', '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + ''.join(urls) + '</urlset>\n')
     if P.MODE == 'agent':
         ridx = [{'recid': rid, 'title': meta[rid].get('title', ''), 'type': meta[rid].get('type', ''),
                  'experiment': meta[rid].get('experiments', []), 'doi': meta[rid].get('doi', ''),
@@ -338,8 +385,9 @@ def maintain(changes_path: Path, build=True):
     rec_hash = manifest.setdefault('records', {}).setdefault('hash', {})
     for rid in touched:
         if touched[rid] is None: rec_hash.pop(rid, None)
-        else: rec_hash[rid] = hashlib.sha256(json.dumps(touched[rid], sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+        else: rec_hash[rid] = record_key(touched[rid])
     manifest['records']['count'] = len(known); manifest['records_sha'] = None
+    manifest['state_digests'] = P.state_digests()
     P.save_manifest(ROOT, manifest)
     build_secs = 0.0; rebuilt = 0
     if build:
@@ -352,7 +400,13 @@ def maintain(changes_path: Path, build=True):
         if m: rebuilt = int(m.group(1))
         elif 'specified files built successfully' in p.stdout:
             m2 = re.search(r'all (\d+) specified', p.stdout); rebuilt = int(m2.group(1)) if m2 else 0
-    return {'changes': len(changes), 'changed_record_routes': len(changed_record_routes),
+    _ops = [ch.get('op', 'update') for ch in changes]
+    return {'changes': len(changes), 'applied_operations': len(changes),
+            'additions': sum(1 for x in _ops if x == 'add'),
+            'updates': sum(1 for x in _ops if x not in ('add', 'delete')),
+            'deletions': sum(1 for x in _ops if x == 'delete'),
+            'unique_affected_record_ids': len(touched_ids), 'final_record_count': len(known),
+            'changed_record_routes': len(changed_record_routes),
             'deleted': len([1 for r in touched.values() if r is None]),
             'affected_facets': len(facet_ops), 'changed_routes': len(set(changed_routes)) + len(filter_routes_touched),
             'rebuilt': rebuilt, 'build_seconds': round(build_secs, 3),

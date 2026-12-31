@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Small shared helpers for CERN Nift migration preparation (stdlib only)."""
 from __future__ import annotations
-import hashlib, json, os, re, tempfile
+import hashlib, html as _html, json, os, re, tempfile
 from pathlib import Path
 try:
     import orjson as _orjson
@@ -73,19 +73,29 @@ def sha256_file(path, n=None):
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
+def record_key(obj):
+    if _orjson is not None:
+        data = _orjson.dumps(obj, option=_orjson.OPT_SORT_KEYS)
+    else:
+        data = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(data).hexdigest()
+
 def load_manifest(root):
     return read_json(Path(root)/'generated'/'manifest.json', {}) or {}
 
 def save_manifest(root, manifest):
     return write_json_if_changed(Path(root)/'generated'/'manifest.json', manifest, compact=True)
 
+_ESC_MAP = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;'})
+_ATTR_MAP = str.maketrans({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#x27;'})
+
 def esc(s):
-    import html
-    return html.escape(str(s or ''), quote=False)
+    return str(s or '').translate(_ESC_MAP)
 
 def attr(s):
-    import html
-    return html.escape(str(s or ''), quote=True)
+    return str(s or '').translate(_ATTR_MAP)
 
+_WS_RE = re.compile(r'\s+')
+_TAG_RE = re.compile(r'<[^>]+>')
 def strip_tags(s):
-    return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', s or '')).strip()
+    return _WS_RE.sub(' ', _TAG_RE.sub(' ', s or '')).strip()

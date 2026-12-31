@@ -2,6 +2,7 @@
 """Disposable fixture negative controls for the Open Data verifier."""
 from __future__ import annotations
 import argparse, gzip, json, shutil, subprocess, sys, os
+NIFT = os.environ.get('NIFT_BIN') or shutil.which('nift') or '/home/nick/.local/bin/nift'
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -46,7 +47,7 @@ def make_fixture(records_path: Path, docs_dir: Path, work: Path):
     p = subprocess.run(cmd, cwd=work, text=True, capture_output=True, env={**os.environ, 'PYTHONPATH': os.environ.get('PYTHONPATH', '')})
     if p.returncode != 0:
         raise SystemExit(p.stderr[-2000:])
-    p = subprocess.run(['/home/nick/.local/bin/nift', 'build', '--all'], cwd=work, text=True, capture_output=True)
+    p = subprocess.run([NIFT, 'build', '--all'], cwd=work, text=True, capture_output=True)
     if p.returncode != 0:
         raise SystemExit(p.stdout + p.stderr)
     for root, dirs, files in os.walk(work / 'public'):

@@ -17,7 +17,7 @@ DOI_RE = re.compile(r'^10\.\d{4,9}/\S+$')
 def build_db(index_path: Path, exact_path: Path | None, db_path: Path):
     t0 = time.perf_counter()
     data = json.loads(Path(index_path).read_text(encoding='utf-8'))
-    docs = data.get('docs', [])
+    docs = sorted(data.get('docs', []), key=lambda d: str(d.get('u', '')))
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = db_path.with_name(db_path.name + f'.building.{os.getpid()}')
@@ -67,6 +67,49 @@ def build_db(index_path: Path, exact_path: Path | None, db_path: Path):
     con.executemany('INSERT OR IGNORE INTO exact_rec(id,doc_id) VALUES(?,?)', rec_rows)
     con.executemany('INSERT OR IGNORE INTO exact_doi(doi,doc_id) VALUES(?,?)', doi_rows)
     con.execute('CREATE INDEX docs_u ON docs(u)')
+    con.execute('CREATE TABLE term_top(expr TEXT NOT NULL, rank INTEGER NOT NULL, doc_id INTEGER NOT NULL, score REAL NOT NULL, PRIMARY KEY(expr, rank)) WITHOUT ROWID')
+    # Precompute deterministic top-k for high-frequency single-term queries.
+    exprs = set()
+    try:
+        con.execute("CREATE VIRTUAL TABLE temp.fv USING fts5vocab(main, fts, row)")
+        high_terms = []
+        for term, df in con.execute('SELECT term, doc FROM temp.fv WHERE doc >= ? ORDER BY doc DESC', (1000,)):
+            exprs.add(_fts_expr(term))
+            if len(term) >= 2:
+                high_terms.append(term)
+        con.execute('DROP TABLE temp.fv')
+        # Precompute common two-term AND plans among the hottest lexical terms.
+        hot = high_terms[:20]
+        for i in range(len(hot)):
+            for j in range(i + 1, len(hot)):
+                e = _fts_expr(hot[i] + ' ' + hot[j])
+                if e: exprs.add(e)
+    except Exception:
+        pass
+    try:
+        from collections import Counter
+        tokcount = Counter()
+        for d in docs:
+            for tok in TOKEN_RE.findall(str(d.get('t', '')) + ' ' + str(d.get('x', ''))):
+                if any(c in tok for c in '-./:_'):
+                    tokcount[tok.lower()] += 1
+        for tok, cnt in tokcount.most_common(160):
+            if cnt >= 50:
+                e = _fts_expr(tok)
+                if e: exprs.add(e)
+    except Exception:
+        pass
+    top_k = 200
+    top_rows = 0
+    for e in sorted(exprs):
+        try:
+            res = con.execute('SELECT fts.rowid, bm25(fts, 8.0, 4.0, 1.0) FROM fts WHERE fts MATCH ? ORDER BY bm25(fts, 8.0, 4.0, 1.0), fts.rowid LIMIT ?', (e, top_k)).fetchall()
+        except sqlite3.OperationalError:
+            continue
+        if res:
+            con.executemany('INSERT OR REPLACE INTO term_top(expr,rank,doc_id,score) VALUES(?,?,?,?)',
+                            [(e, i, r[0], r[1]) for i, r in enumerate(res)])
+            top_rows += len(res)
     con.commit()
     con.execute('INSERT INTO fts(fts) VALUES("optimize")')
     con.commit()
@@ -77,7 +120,8 @@ def build_db(index_path: Path, exact_path: Path | None, db_path: Path):
     con.close()
     os.replace(tmp_path, db_path)
     return {'build_seconds': round(time.perf_counter() - t0, 3), 'docs': len(docs),
-            'db_bytes': db_path.stat().st_size, 'record_exact': len(rec_rows), 'doi_exact': len(doi_rows)}
+            'db_bytes': db_path.stat().st_size, 'record_exact': len(rec_rows), 'doi_exact': len(doi_rows),
+            'precomputed_expressions': len(exprs), 'precomputed_rows': top_rows}
 
 
 def connect(db_path: Path):
@@ -120,7 +164,8 @@ def _rows_to_docs(con, rows):
     for r in rows:
         d = got.get(r[0])
         if not d: continue
-        out.append({'id': d[0], 'u': d[1], 't': d[2], 'h': json.loads(d[3]) if d[3].startswith('[') else (d[3].split(' || ') if d[3] else []), 'x': d[4] or '', 'score': r[1] if len(r) > 1 else 0})
+        score = r[1] if len(r) > 1 else 0
+        out.append({'id': d[0], 'u': d[1], 't': d[2], 'h': json.loads(d[3]) if d[3].startswith('[') else (d[3].split(' || ') if d[3] else []), 'x': d[4] or '', 'score': score})
     return out
 
 
@@ -141,10 +186,17 @@ def search(con, query: str, limit=50, prefix_last=True):
     expr = _fts_expr(ql, prefix_last=prefix_last)
     if not expr:
         return []
-    try:
-        rows = con.execute('SELECT fts.rowid, bm25(fts, 8.0, 4.0, 1.0) AS score, d.u FROM fts JOIN docs d ON d.id=fts.rowid WHERE fts MATCH ? ORDER BY score, d.u LIMIT ?', (expr, limit)).fetchall()
-    except sqlite3.OperationalError:
-        return []
+    rows = None
+    if limit <= 200:
+        try:
+            rows = con.execute('SELECT doc_id, score FROM term_top WHERE expr=? ORDER BY rank LIMIT ?', (expr, limit)).fetchall()
+        except sqlite3.OperationalError:
+            rows = None
+    if not rows:
+        try:
+            rows = con.execute('SELECT fts.rowid, bm25(fts, 8.0, 4.0, 1.0) AS score FROM fts WHERE fts MATCH ? ORDER BY score, fts.rowid LIMIT ?', (expr, limit)).fetchall()
+        except sqlite3.OperationalError:
+            return []
     # BM25 returns smaller (more negative) values for stronger matches; keep that order.
     out = _rows_to_docs(con, rows)
     for o in out:
@@ -174,7 +226,8 @@ if __name__ == '__main__':
 class NativeSearch:
     """Thin ctypes wrapper over the compiled read-only search helper."""
     def __init__(self, lib_path: Path):
-        import ctypes
+        import ctypes, threading
+        from collections import OrderedDict
         self.lib = ctypes.CDLL(str(lib_path))
         self.lib.search_open.argtypes = [ctypes.c_char_p]
         self.lib.search_open.restype = ctypes.c_void_p
@@ -182,6 +235,13 @@ class NativeSearch:
         self.lib.search_query.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
         self.lib.search_query.restype = ctypes.c_int
         self.db_path = None
+        self.cache_enabled = True
+        self.cache_size = 512
+        self._cache = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self._tls = threading.local()
     def open(self):
         h = self.lib.search_open(str(self.db_path).encode())
         if not h: raise RuntimeError('cannot open search db ' + str(self.db_path))
@@ -190,19 +250,39 @@ class NativeSearch:
         self.lib.search_close(h)
     def query(self, h, q, limit=50):
         import ctypes
-        buf = ctypes.create_string_buffer(65536)
+        key = (str(q), int(limit))
+        if self.cache_enabled:
+            with self._cache_lock:
+                hit = self._cache.get(key)
+                if hit is not None:
+                    self._cache.move_to_end(key)
+                    self.cache_hits += 1
+                    return hit
+                self.cache_misses += 1
+        buf = getattr(self._tls, 'buf', None)
+        if buf is None:
+            buf = ctypes.create_string_buffer(65536)
+            self._tls.buf = buf
         n = self.lib.search_query(h, q.encode('utf-8'), int(limit), buf, len(buf))
-        if n <= 0: return []
-        raw = buf.raw[:n]
-        parts = raw.split(b'\x00')
-        out = []
-        i = 0
-        while i + 1 < len(parts) and len(out) < limit:
-            if parts[i] == b'' and parts[i+1] == b'': break
-            try:
-                u = parts[i].decode('utf-8', 'replace'); t = parts[i+1].decode('utf-8', 'replace')
-            except Exception:
-                break
-            out.append({'u': u, 't': t})
-            i += 2
+        if n <= 0:
+            out = []
+        else:
+            raw = buf.raw[:n]
+            parts = raw.split(b'\x00')
+            out = []
+            i = 0
+            while i + 1 < len(parts) and len(out) < limit:
+                if parts[i] == b'' and parts[i+1] == b'': break
+                try:
+                    u = parts[i].decode('utf-8', 'replace'); t = parts[i+1].decode('utf-8', 'replace')
+                except Exception:
+                    break
+                out.append({'u': u, 't': t})
+                i += 2
+        if self.cache_enabled:
+            with self._cache_lock:
+                self._cache[key] = out
+                self._cache.move_to_end(key)
+                while len(self._cache) > self.cache_size:
+                    self._cache.popitem(last=False)
         return out

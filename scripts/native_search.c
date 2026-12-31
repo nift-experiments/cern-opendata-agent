@@ -10,6 +10,8 @@ typedef struct {
     sqlite3_stmt *st_rec;
     sqlite3_stmt *st_doi;
     sqlite3_stmt *st_fts;
+    sqlite3_stmt *st_doc;
+    sqlite3_stmt *st_top;
 } SearchHandle;
 
 static int is_token_char(unsigned char c) {
@@ -36,7 +38,9 @@ void *search_open(const char *path) {
     h->db = db;
     prepare_or_null(db, "SELECT d.u,d.t FROM exact_rec e JOIN docs d ON d.id=e.doc_id WHERE e.id=? LIMIT 1", &h->st_rec);
     prepare_or_null(db, "SELECT d.u,d.t FROM exact_doi e JOIN docs d ON d.id=e.doc_id WHERE e.doi=? LIMIT 1", &h->st_doi);
-    prepare_or_null(db, "SELECT fts.rowid, bm25(fts, 8.0, 4.0, 1.0), d.u, d.t FROM fts JOIN docs d ON d.id=fts.rowid WHERE fts MATCH ? ORDER BY bm25(fts,8.0,4.0,1.0), d.u LIMIT ?", &h->st_fts);
+    prepare_or_null(db, "WITH top AS MATERIALIZED (SELECT fts.rowid AS id, bm25(fts, 8.0, 4.0, 1.0) AS score FROM fts WHERE fts MATCH ? ORDER BY score, id LIMIT ?) SELECT d.u,d.t FROM top JOIN docs d ON d.id=top.id ORDER BY top.score, top.id", &h->st_fts);
+    prepare_or_null(db, "SELECT u,t FROM docs WHERE id=? LIMIT 1", &h->st_doc);
+    prepare_or_null(db, "SELECT d.u,d.t FROM term_top tt JOIN docs d ON d.id=tt.doc_id WHERE tt.expr=? ORDER BY tt.rank LIMIT ?", &h->st_top);
     return h;
 }
 void search_close(void *handle) {
@@ -45,6 +49,8 @@ void search_close(void *handle) {
     if (h->st_rec) sqlite3_finalize(h->st_rec);
     if (h->st_doi) sqlite3_finalize(h->st_doi);
     if (h->st_fts) sqlite3_finalize(h->st_fts);
+    if (h->st_doc) sqlite3_finalize(h->st_doc);
+    if (h->st_top) sqlite3_finalize(h->st_top);
     sqlite3_close(h->db);
     free(h);
 }
@@ -72,6 +78,31 @@ static int run_rows(sqlite3_stmt *st, char *out, int cap, int col_u, int col_t) 
     if (rows == 0) { out[0] = 0; return 0; }
     return pos;
 }
+
+static int run_fts(SearchHandle *h, sqlite3_stmt *st, char *out, int cap) {
+    int pos = 0, rows = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        sqlite3_int64 id = sqlite3_column_int64(st, 0);
+        sqlite3_stmt *d = h->st_doc;
+        if (!d) break;
+        sqlite3_bind_int64(d, 1, id);
+        if (sqlite3_step(d) == SQLITE_ROW) {
+            const char *u = (const char *)sqlite3_column_text(d, 0);
+            const char *t = (const char *)sqlite3_column_text(d, 1);
+            int p = write_cell(out, cap, pos, u ? u : "");
+            if (p >= 0) {
+                pos = p;
+                p = write_cell(out, cap, pos, t ? t : "");
+                if (p >= 0) { pos = p; rows++; }
+            }
+        }
+        sqlite3_reset(d);
+        if (pos >= cap - 2) break;
+    }
+    sqlite3_reset(st); sqlite3_clear_bindings(st);
+    if (rows == 0) { if (cap > 0) out[0] = 0; return 0; }
+    return pos;
+}
 int search_query(void *handle, const char *query, int limit, char *out, int outcap) {
     if (!handle || !query || !out || outcap < 2) return -1;
     SearchHandle *h = (SearchHandle *)handle;
@@ -82,17 +113,23 @@ int search_query(void *handle, const char *query, int limit, char *out, int outc
     char *end = s + strlen(s);
     while (end > s && isspace((unsigned char)end[-1])) *--end = 0;
     int rc = -1;
+    for (char *p = s; *p; p++) {
+        if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
+    }
     int all_digits = *s != 0;
     for (char *p = s; *p; p++) if (!isdigit((unsigned char)*p)) { all_digits = 0; break; }
     int is_doi = (strncmp(s, "10.", 3) == 0 && strchr(s, '/') != NULL && strchr(s, ' ') == NULL);
     if (all_digits && h->st_rec) {
         sqlite3_bind_text(h->st_rec, 1, s, -1, SQLITE_TRANSIENT);
         rc = run_rows(h->st_rec, out, outcap, 0, 1);
+        if (rc > 0) { free(q); return rc; }
     } else if (is_doi && h->st_doi) {
         char low[512]; lower_copy(low, s, sizeof(low));
         sqlite3_bind_text(h->st_doi, 1, low, -1, SQLITE_TRANSIENT);
         rc = run_rows(h->st_doi, out, outcap, 0, 1);
-    } else {
+        if (rc > 0) { free(q); return rc; }
+    }
+    {
         char elems[32][512]; int etype[32]; int ne = 0;
         const char *p = s;
         while (*p && ne < 32) {
@@ -125,9 +162,18 @@ int search_query(void *handle, const char *query, int limit, char *out, int outc
             if (elen >= (int)sizeof(expr) - 8) break;
         }
         if (ne > 0 && h->st_fts) {
-            sqlite3_bind_text(h->st_fts, 1, expr, -1, SQLITE_TRANSIENT);
-            sqlite3_bind_int(h->st_fts, 2, limit > 0 ? limit : 50);
-            rc = run_rows(h->st_fts, out, outcap, 2, 3);
+            int lim = limit > 0 ? limit : 50;
+            rc = 0;
+            if (h->st_top && lim <= 200) {
+                sqlite3_bind_text(h->st_top, 1, expr, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(h->st_top, 2, lim);
+                rc = run_rows(h->st_top, out, outcap, 0, 1);
+            }
+            if (rc <= 0) {
+                sqlite3_bind_text(h->st_fts, 1, expr, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(h->st_fts, 2, lim);
+                rc = run_rows(h->st_fts, out, outcap, 0, 1);
+            }
         }
     }
     free(q);
