@@ -125,8 +125,13 @@ def clean_rebuild(changes, records_path: Path, docs_dir: Path | None, reason: st
                         try: x.unlink()
                         except FileNotFoundError: pass
         tprep = time.perf_counter()
-        prep = P.prepare(tmp_path, docs_dir, 'all', force=True)
+        prep_cmd = [sys.executable, str(ROOT / 'scripts' / 'prepare.py'), '--records', str(tmp_path), '--stage', 'all', '--force', '--prepare-only']
+        if docs_dir or docs_dir == Path(''):
+            prep_cmd += ['--docs-dir', str(docs_dir)]
+        p = subprocess.run(prep_cmd, cwd=ROOT, text=True, capture_output=True)
         prep_wall = time.perf_counter() - tprep
+        if p.returncode != 0:
+            raise RuntimeError(p.stdout + p.stderr)
         tbuild = time.perf_counter()
         p = subprocess.run([NIFT, 'build', '--all'], cwd=ROOT, text=True, capture_output=True)
         build_wall = time.perf_counter() - tbuild
