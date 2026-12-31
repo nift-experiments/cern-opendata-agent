@@ -111,7 +111,11 @@ def clean_rebuild(changes, records_path: Path, docs_dir: Path | None, reason: st
     tmp_path = Path(tmp_name)
     tmp_path.write_bytes(dumps_json_bytes({'records': modified}))
     write_t = time.perf_counter() - t0
+    final_count = len(modified)
     try:
+        # Release the large source record graphs before spawning a separate clean preparation process.
+        del src_records, raw, recs, modified
+        import gc; gc.collect()
         # Complete clean reconstruction: remove derived state and Nift publication state (keep configs)
         import shutil
         for d in (GEN, PUBLIC, ROOT / 'state'):
@@ -147,11 +151,11 @@ def clean_rebuild(changes, records_path: Path, docs_dir: Path | None, reason: st
     out = {'changes': len(changes), 'applied_operations': len(changes),
            'additions': sum(1 for x in ops if x == 'add'), 'updates': sum(1 for x in ops if x not in ('add', 'delete')),
            'deletions': sum(1 for x in ops if x == 'delete'), 'unique_affected_record_ids': len(touched_ids),
-           'final_record_count': len(modified), 'changed_record_routes': len(touched_ids), 'deleted': 0,
+           'final_record_count': final_count, 'changed_record_routes': len(touched_ids), 'deleted': 0,
            'affected_facets': 0, 'changed_routes': 0, 'rebuilt': rebuilt,
            'build_seconds': round(build_wall, 3), 'write_seconds': round(write_t + prep_wall, 3),
            'total_seconds': round(time.perf_counter() - t0, 3), 'strategy': 'clean_reconstruction',
-           'strategy_reason': reason, 'strategy_estimates': estimates, 'clean_source_records': len(modified)}
+           'strategy_reason': reason, 'strategy_estimates': estimates, 'clean_source_records': final_count}
     return out
 
 
