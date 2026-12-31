@@ -5,11 +5,10 @@
     "output-dir": "public/",
     "output-ext": ".html",
     "default-template": "templates/record.html",
-    "build-threads": 16,
+    "build-threads": 4,
     "incremental-mode": "hybrid",
     "minify-exts": [],
-    "optional-content": true,
-    "template-engine": "vm"
+    "optional-content": true
   },
   "tasks": {
     "validate-sources": {

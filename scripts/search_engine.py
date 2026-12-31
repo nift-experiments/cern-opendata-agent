@@ -22,6 +22,7 @@ def _loads(data):
 
 TOKEN_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]*')
 DOI_RE = re.compile(r'^10\.\d{4,9}/\S+$')
+PUNCT_TOKEN_RE = re.compile(r'(?=[A-Za-z0-9_.:/-]*[_.:/-])[A-Za-z0-9_][A-Za-z0-9_.:/-]*')
 
 
 def build_db(index_path: Path, exact_path: Path | None, db_path: Path):
@@ -108,18 +109,17 @@ def build_db(index_path: Path, exact_path: Path | None, db_path: Path):
         raw_ngrams = Counter()
         WORD_RE = re.compile(r'[A-Za-z0-9_]+')
         for d in docs:
-            t_txt = str(d.get('t', '')); h_txt = ' '.join(d.get('h') or [])
-            all_txt = t_txt + ' ' + h_txt
-            for tok in TOKEN_RE.findall(all_txt):
-                if not tok.isalnum():
-                    tl = tok.lower()
-                    tokcount[tl] += 1
-                    if '-' in tl:
-                        pos = tl.find('-')
-                        while pos > 0:
-                            pref = tl[:pos]
-                            if len(pref) >= 3: tokcount[pref] += 1
-                            pos = tl.find('-', pos + 1)
+            t_txt = str(d.get('t', '')); h_txt = ' '.join(d.get('h') or []); x_txt = str(d.get('x', ''))
+            all_txt = t_txt + ' ' + h_txt + ' ' + x_txt
+            for m in PUNCT_TOKEN_RE.finditer(all_txt):
+                tok = m.group(0); tl = tok.lower()
+                tokcount[tl] += 1
+                if '-' in tl:
+                    pos = tl.find('-')
+                    while pos > 0:
+                        pref = tl[:pos]
+                        if len(pref) >= 3: tokcount[pref] += 1
+                        pos = tl.find('-', pos + 1)
             toks = [w.lower() for w in WORD_RE.findall(t_txt + ' ' + h_txt)]
             seen = set()
             for n in (2, 3, 4):

@@ -3,7 +3,7 @@
 Round 6 retains Nift v4.25.0 and the Round 5.1 architecture, and adds measured engineering improvements:
 
 - Open Data preparation: cached/early-return URL rewriting, shared per-record filter fragments, parallel document conversion, direct atomic writes for fresh outputs, explicit CLI shutdown, and reusable Markdown instances.
-- Open Data publication: released Nift VM template engine and 16 build threads, verified for every page with zero legacy fallback; cold disk-backed publication remains dominated by 31,671-output filesystem work and is handed to Nift core engineering.
+- Open Data publication: evaluated released Nift VM template engine/16 build threads; retained the default legacy engine and four build threads because VM/16 regressed cold disk-backed and no-change publication on ABBA checks. Publication remains dominated by 31,671-output filesystem work and is handed to Nift core engineering.
 - Open Data verification: exhaustive independent verification rewritten to avoid whole-page unescaping, redundant link stat calls and quadratic filter membership scans; complete certification fell from ~107 s to ~35 s with identical assertions.
 - Adaptive maintenance: planner selects targeted incremental, batched incremental reconstruction or complete clean reconstruction with machine-readable estimates, strategy and rationale; large-batch 25k auto uses batched reconstruction and meets <30 s on the benchmark host.
 - Search: corpus-derived hot single/pair/triple/punctuation/phrase/DOI-prefix plans, parallel materialisation, and faster build tokenisation. Semantic parity is preserved for all 168 queries; multi-term plan latency and uncached throughput improve substantially.
